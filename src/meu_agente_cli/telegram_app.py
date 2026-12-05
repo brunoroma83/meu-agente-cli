@@ -1252,6 +1252,13 @@ if __name__ == "__main__":
         print("[ERRO] Falha ao inicializar componentes críticos do agente.")
         sys.exit(1)
 
+    # Inicia o agendador de cron jobs também no serviço headless do Telegram
+    # (seguro em multi-instância graças ao FOR UPDATE SKIP LOCKED no PostgreSQL)
+    if os.environ.get("DISABLE_SCHEDULER", "").strip().lower() not in ("1", "true", "yes"):
+        from meu_agente_cli import scheduler
+        scheduler.start_scheduler()
+        logging.info("Agendador de tarefas (Cron) iniciado em segundo plano no serviço Telegram.")
+
     logging.info("Bot do Telegram do Meu Agente CLI Iniciado com Sucesso!")
     print(f"===========================================================")
     print(f"Bot do Telegram do Meu Agente CLI Iniciado com Sucesso!")

@@ -437,12 +437,20 @@ def get_mcp_prompt_instructions() -> List[str]:
         if not tools:
             continue
 
+        sample_tools = ", ".join(f"'mcp_{server_name}_{t['name']}'" for t in tools[:3])
         instructions.append(f"\n--- FERRAMENTAS MCP CONECTADAS: Servidor '{server_name.upper()}' ---")
-        instructions.append(
-            f"DIRETRIZES MANDATÓRIAS PARA FERRAMENTAS DO {server_name.upper()}:\n"
-            f"1. CONSULTAS E LISTAGENS: Sempre que o usuário pedir para ver, listar, buscar ou consultar tarefas, clientes, reuniões, dashboard ou contatos do CRM, você DEVE responder EXCLUSIVAMENTE com o bloco JSON da ferramenta correspondente (ex: 'mcp_{server_name}_list_tasks', 'mcp_{server_name}_list_clients', 'mcp_{server_name}_get_dashboard'). É TERMINANTEMENTE PROIBIDO inventar tarefas ou clientes fictícios em texto.\n"
-            "2. HUMAN-IN-THE-LOOP: Para ações de criação ou modificação, se faltar algum parâmetro obrigatório, NÃO invente dados. Pergunte ao usuário o que falta e aguarde a resposta.\n"
+        guidance = (
+            f"DIRETRIZES PARA FERRAMENTAS DO SERVIDOR MCP '{server_name.upper()}':\n"
+            f"1. CONSULTAS E OPERAÇÕES REAIS: Sempre que o usuário solicitar dados ou ações atendidas por este servidor, "
+            f"responda EXCLUSIVAMENTE com o bloco JSON da ferramenta correspondente (ex: {sample_tools}). "
+            f"NUNCA invente ou simule resultados em texto sem consultar o servidor MCP.\n"
+            f"2. HUMAN-IN-THE-LOOP: Para ações de criação, alteração ou exclusão, se faltar algum parâmetro obrigatório, "
+            f"NÃO invente dados — pergunte ao usuário o que falta e aguarde a resposta.\n"
         )
+        custom_hint = (s.get("prompt_hint") or "").strip()
+        if custom_hint:
+            guidance += f"3. DIRETRIZES ESPECÍFICAS DO SERVIDOR: {custom_hint}\n"
+        instructions.append(guidance)
 
         for t in tools:
             t_name = t["name"]

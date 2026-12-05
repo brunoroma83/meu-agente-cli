@@ -1,4 +1,7 @@
 import os
+import atexit
+import queue
+import threading
 import logging
 import subprocess
 import time
@@ -6,14 +9,166 @@ import sys
 import getpass
 import json
 from decimal import Decimal
-from datetime import datetime, date
+from datetime import datetime, date, timezone, timedelta
 from typing import List, Tuple, Dict, Any, Optional
 import psycopg
 from psycopg import Connection, sql
 from croniter import croniter
 from meu_agente_cli.config import load_bootstrap_config, clean_string
 
+try:
+    from zoneinfo import ZoneInfo
+    _BRT_TZ = ZoneInfo("America/Sao_Paulo")
+except Exception:
+    _BRT_TZ = timezone(timedelta(hours=-3))
+
+def now_brt() -> datetime:
+    """Retorna data/hora atual no fuso de Brasília (naive para compatibilidade com colunas TIMESTAMP)."""
+    return datetime.now(_BRT_TZ).replace(tzinfo=None)
+
 DB_NAME = os.environ.get("DB_NAME") or "meu_agente_cli"
+
+# =====================================================================
+# POOL DE CONEXÕES THREAD-SAFE (SEM DEPENDÊNCIAS EXTERNAS)
+# =====================================================================
+
+_POOL_MAX_SIZE = int(os.environ.get("DB_POOL_MAX_SIZE", "10"))
+_CONN_POOL: "queue.LifoQueue[Connection]" = queue.LifoQueue(maxsize=_POOL_MAX_SIZE)
+_POOL_LOCK = threading.Lock()
+_UNIX_SOCKET_AVAILABLE: Optional[bool] = None
+_CACHED_DB_PARAMS: Optional[Dict[str, Any]] = None
+
+
+class _PooledConnection:
+    """Proxy de conexão que devolve a conexão limpa ao pool ao sair de `with` ou chamar `.close()`."""
+
+    def __init__(self, raw_conn: Connection):
+        self._raw = raw_conn
+        self._released = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+    @property
+    def closed(self) -> bool:
+        return self._released or self._raw.closed
+
+    @property
+    def autocommit(self) -> bool:
+        return self._raw.autocommit
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        self._raw.autocommit = value
+
+    def close(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _return_connection_to_pool(self._raw)
+
+    def __enter__(self) -> "_PooledConnection":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if exc_type is not None:
+            try:
+                if not self._raw.closed and not self._raw.autocommit:
+                    self._raw.rollback()
+            except Exception:
+                pass
+        self.close()
+        return False
+
+
+def _resolve_db_params() -> Dict[str, Any]:
+    global _CACHED_DB_PARAMS
+    with _POOL_LOCK:
+        if _CACHED_DB_PARAMS is not None:
+            return _CACHED_DB_PARAMS
+        cfg = load_bootstrap_config()
+        db_user = os.environ.get("DB_USER") or cfg.get("db_user", "postgres")
+        db_pass = os.environ.get("DB_PASSWORD") or cfg.get("db_password", "")
+        db_host = os.environ.get("DB_HOST") or cfg.get("db_host", "127.0.0.1")
+        db_port_val = os.environ.get("DB_PORT") or cfg.get("db_port", 5432)
+        try:
+            db_port = int(db_port_val)
+        except (ValueError, TypeError):
+            db_port = 5432
+        _CACHED_DB_PARAMS = {
+            "user": db_user,
+            "password": db_pass,
+            "host": db_host,
+            "port": db_port,
+        }
+        return _CACHED_DB_PARAMS
+
+
+def _open_raw_connection(dbname: str) -> Connection:
+    global _UNIX_SOCKET_AVAILABLE
+    params = _resolve_db_params()
+    db_host = params["host"]
+
+    # 1. Tenta peer authentication local (Unix socket no WSL) apenas se ainda não falhou antes
+    if (
+        db_host in ("127.0.0.1", "localhost")
+        and not os.path.exists("/.dockerenv")
+        and os.name != "nt"
+        and _UNIX_SOCKET_AVAILABLE is not False
+    ):
+        try:
+            conn = psycopg.connect(dbname=dbname)
+            _UNIX_SOCKET_AVAILABLE = True
+            return conn
+        except psycopg.Error:
+            _UNIX_SOCKET_AVAILABLE = False
+
+    # 2. Conexão TCP direta
+    try:
+        return psycopg.connect(
+            dbname=dbname,
+            user=params["user"],
+            password=params["password"],
+            host=db_host,
+            port=params["port"],
+        )
+    except psycopg.Error as e:
+        logging.error("Falha ao obter conexão com o banco de dados %s: %s", dbname, e)
+        raise e
+
+
+def _return_connection_to_pool(raw_conn: Connection) -> None:
+    try:
+        if raw_conn.closed or getattr(raw_conn, "broken", False):
+            return
+        if raw_conn.autocommit:
+            raw_conn.autocommit = False
+        # Garante que nenhuma transação pendente vaze para o próximo consumidor
+        if raw_conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            raw_conn.rollback()
+        _CONN_POOL.put_nowait(raw_conn)
+    except Exception:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+
+
+def reset_pool() -> None:
+    """Descarta conexões em cache e invalida parâmetros cacheados (ex: após trocar credenciais)."""
+    global _CACHED_DB_PARAMS, _UNIX_SOCKET_AVAILABLE
+    with _POOL_LOCK:
+        _CACHED_DB_PARAMS = None
+        _UNIX_SOCKET_AVAILABLE = None
+        while not _CONN_POOL.empty():
+            try:
+                raw_conn = _CONN_POOL.get_nowait()
+                raw_conn.close()
+            except Exception:
+                break
+
+
+atexit.register(reset_pool)
 
 def run_wsl_command(cmd_list: list) -> subprocess.CompletedProcess:
     """Executa um comando no WSL."""
@@ -85,41 +240,28 @@ def ensure_postgresql_service() -> bool:
 
 def get_connection(dbname: Optional[str] = None) -> Connection:
     """
-    Retorna uma conexão com o banco de dados PostgreSQL.
+    Retorna uma conexão com o banco de dados PostgreSQL (utilizando o pool para o banco padrão).
+    Suporta tanto `with get_connection() as conn:` quanto `conn.close()`.
     """
-    if dbname is None:
-        dbname = DB_NAME
+    target_db = DB_NAME if dbname is None else dbname
 
-    cfg = load_bootstrap_config()
-    db_user = os.environ.get("DB_USER") or cfg.get("db_user", "postgres")
-    db_pass = os.environ.get("DB_PASSWORD") or cfg.get("db_password", "")
-    db_host = os.environ.get("DB_HOST") or cfg.get("db_host", "127.0.0.1")
-    db_port_val = os.environ.get("DB_PORT") or cfg.get("db_port", 5432)
+    # Conexões para bancos auxiliares (ex: 'postgres' para CREATE DATABASE) não entram no pool
+    if dbname is not None and dbname != DB_NAME:
+        return _open_raw_connection(target_db)
 
-    try:
-        db_port = int(db_port_val)
-    except (ValueError, TypeError):
-        db_port = 5432
-
-    # 1. Tenta peer authentication local (Unix socket no WSL) se não estiver no Docker
-    if db_host in ("127.0.0.1", "localhost") and not os.path.exists("/.dockerenv"):
+    while True:
         try:
-            return psycopg.connect(dbname=dbname)
-        except psycopg.Error:
+            raw_conn = _CONN_POOL.get_nowait()
+        except queue.Empty:
+            break
+        if not raw_conn.closed and not getattr(raw_conn, "broken", False):
+            return _PooledConnection(raw_conn)
+        try:
+            raw_conn.close()
+        except Exception:
             pass
 
-    # 2. Se falhar ou se for conexão remota, tenta conexão TCP
-    try:
-        return psycopg.connect(
-            dbname=dbname,
-            user=db_user,
-            password=db_pass,
-            host=db_host,
-            port=db_port
-        )
-    except psycopg.Error as e:
-        logging.error("Falha ao obter conexão com o banco de dados %s: %s", dbname, e)
-        raise e
+    return _PooledConnection(_open_raw_connection(target_db))
 
 def init_database() -> bool:
     """
@@ -175,6 +317,7 @@ def init_database() -> bool:
             
             from meu_agente_cli.config import save_bootstrap_config
             save_bootstrap_config(cfg)
+            reset_pool()
             try:
                 conn = get_connection(dbname=DB_NAME)
             except Exception as retry_err:
@@ -297,9 +440,22 @@ def init_database() -> bool:
                     api_key TEXT,
                     transport VARCHAR(20) DEFAULT 'sse',
                     headers JSONB DEFAULT '{}'::jsonb,
+                    prompt_hint TEXT DEFAULT '',
                     is_active BOOLEAN DEFAULT TRUE,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            # 13. Tabela dedicada de logs de execução dos Cron Jobs
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS cron_job_logs (
+                    id SERIAL PRIMARY KEY,
+                    job_id INT REFERENCES cron_jobs(id) ON DELETE SET NULL,
+                    job_name VARCHAR(100) NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'success',
+                    output TEXT NOT NULL,
+                    executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
             
@@ -308,6 +464,7 @@ def init_database() -> bool:
             cur.execute("ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE")
             cur.execute("ALTER TABLE audio_transcriptions ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE")
             cur.execute("ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE")
+            cur.execute("ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS prompt_hint TEXT DEFAULT ''")
             cur.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS is_default BOOLEAN DEFAULT FALSE")
             
         conn.commit()
@@ -338,28 +495,39 @@ def init_database() -> bool:
 def get_setting(key: str, default: Optional[str] = None) -> Optional[str]:
     """Retorna um valor das configurações."""
     try:
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
-            res = cur.fetchone()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
+                res = cur.fetchone()
         return res[0] if res else default
     except Exception:
         return default
+
+def get_settings_batch(keys: List[str]) -> Dict[str, str]:
+    """Carrega múltiplas chaves da tabela settings em uma única consulta SQL."""
+    if not keys:
+        return {}
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT key, value FROM settings WHERE key = ANY(%s)", (keys,))
+                rows = cur.fetchall()
+        return {row[0]: row[1] for row in rows if row[1] is not None}
+    except Exception:
+        return {}
 
 def set_setting(key: str, value: str) -> bool:
     """Insere ou atualiza um valor nas configurações."""
     try:
         val_clean = clean_string(value)
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO settings (key, value) VALUES (%s, %s) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                (key, val_clean)
-            )
-        conn.commit()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO settings (key, value) VALUES (%s, %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    (key, val_clean)
+                )
+            conn.commit()
         return True
     except Exception as e:
         print(f"[ERROR] Erro ao salvar configuração {key}: {e}", file=sys.stderr)
@@ -380,14 +548,22 @@ def set_chat_history_limit(limit: int) -> bool:
     return set_setting("chat_history_limit", str(limit))
 
 def get_backup_llm_config() -> dict:
-    """Retorna a configuração completa do LLM de backup."""
-    enabled_val = get_setting("backup_llm_enabled", "false")
+    """Retorna a configuração completa do LLM de backup em uma única consulta SQL."""
+    keys = [
+        "backup_llm_enabled",
+        "backup_llm_provider",
+        "backup_active_model",
+        "backup_provider_api_key",
+        "backup_provider_base_url",
+    ]
+    batch = get_settings_batch(keys)
+    enabled_val = batch.get("backup_llm_enabled", "false")
     return {
         "enabled": str(enabled_val).lower() in ("true", "1", "yes"),
-        "provider": get_setting("backup_llm_provider", "") or "",
-        "model": get_setting("backup_active_model", "") or "",
-        "api_key": get_setting("backup_provider_api_key", "") or "",
-        "base_url": get_setting("backup_provider_base_url", "") or ""
+        "provider": batch.get("backup_llm_provider", "") or "",
+        "model": batch.get("backup_active_model", "") or "",
+        "api_key": batch.get("backup_provider_api_key", "") or "",
+        "base_url": batch.get("backup_provider_base_url", "") or ""
     }
 
 def set_backup_llm_config(
@@ -551,27 +727,129 @@ def delete_user_note(note_id: int) -> bool:
 
 # 4. Agendamentos de Tarefas (Cron Jobs)
 def add_cron_job(name: str, cron_expression: str, task_prompt: str) -> bool:
-    """Adiciona um novo cron job de subagente, calculando o próximo disparo."""
+    """Adiciona um novo cron job de subagente, calculando o próximo disparo no horário de Brasília."""
     try:
         name_clean = clean_string(name)
         prompt_clean = clean_string(task_prompt)
-        # Valida a expressão cron e calcula o próximo disparo
-        base_time = datetime.now()
-        iter = croniter(cron_expression, base_time)
-        next_run = iter.get_next(datetime)
+        # Valida a expressão cron e calcula o próximo disparo em horário de Brasília
+        base_time = now_brt()
+        iter_cron = croniter(cron_expression, base_time)
+        next_run = iter_cron.get_next(datetime)
         
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO cron_jobs (name, cron_expression, next_run, task_prompt) VALUES (%s, %s, %s, %s)",
-                (name_clean, cron_expression, next_run, prompt_clean)
-            )
-        conn.commit()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO cron_jobs (name, cron_expression, next_run, task_prompt) VALUES (%s, %s, %s, %s)",
+                    (name_clean, cron_expression, next_run, prompt_clean)
+                )
+            conn.commit()
         return True
     except Exception as e:
         print(f"[ERROR] Erro ao criar cronjob: {e}", file=sys.stderr)
         return False
+
+def claim_due_cron_jobs(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """
+    Reivindica atomicamente os cron jobs vencidos usando `FOR UPDATE SKIP LOCKED`,
+    evitando execução duplicada em ambientes com múltiplos workers/containers.
+    Atualiza `last_run`/`next_run` (ou marca `status = 'error'` se a expressão for inválida)
+    dentro da mesma transação.
+    """
+    current_time = now or now_brt()
+    claimed: List[Dict[str, Any]] = []
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, name, cron_expression, next_run, last_run, task_prompt, status
+                    FROM cron_jobs
+                    WHERE active = TRUE AND status = 'active' AND next_run <= %s
+                    ORDER BY next_run ASC
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (current_time,)
+                )
+                rows = cur.fetchall()
+
+                for r in rows:
+                    job_id, name, cron_expr, next_run, last_run, prompt, status = r
+                    try:
+                        new_next_run = croniter(cron_expr, current_time).get_next(datetime)
+                    except Exception as cron_err:
+                        logging.error(
+                            "Cron: Expressão inválida '%s' no job #%s ('%s'): %s. Marcando como 'error'.",
+                            cron_expr, job_id, name, cron_err
+                        )
+                        cur.execute("UPDATE cron_jobs SET status = 'error' WHERE id = %s", (job_id,))
+                        continue
+
+                    cur.execute(
+                        "UPDATE cron_jobs SET last_run = %s, next_run = %s WHERE id = %s",
+                        (current_time, new_next_run, job_id)
+                    )
+                    claimed.append({
+                        "id": job_id,
+                        "name": name,
+                        "cron_expression": cron_expr,
+                        "next_run": new_next_run,
+                        "last_run": current_time,
+                        "task_prompt": prompt,
+                        "status": status,
+                    })
+            conn.commit()
+        return claimed
+    except Exception as e:
+        logging.error("Erro ao reivindicar cronjobs vencidos: %s", e)
+        return []
+
+def add_cron_job_log(job_id: Optional[int], job_name: str, output: str, status: str = "success") -> bool:
+    """Registra o log de execução de um cron job na tabela dedicada `cron_job_logs`."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO cron_job_logs (job_id, job_name, status, output, executed_at) VALUES (%s, %s, %s, %s, %s)",
+                    (job_id, clean_string(job_name), clean_string(status), clean_string(output), now_brt())
+                )
+            conn.commit()
+        return True
+    except Exception as e:
+        logging.error("Erro ao salvar log de cronjob #%s: %s", job_id, e)
+        return False
+
+def list_cron_job_logs(job_id: Optional[int] = None, limit: int = 20) -> List[Dict[str, Any]]:
+    """Lista os logs de execução recentes da tabela `cron_job_logs`."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                if job_id is not None:
+                    cur.execute(
+                        "SELECT id, job_id, job_name, status, output, executed_at "
+                        "FROM cron_job_logs WHERE job_id = %s ORDER BY id DESC LIMIT %s",
+                        (job_id, limit)
+                    )
+                else:
+                    cur.execute(
+                        "SELECT id, job_id, job_name, status, output, executed_at "
+                        "FROM cron_job_logs ORDER BY id DESC LIMIT %s",
+                        (limit,)
+                    )
+                rows = cur.fetchall()
+        return [
+            {
+                "id": r[0],
+                "job_id": r[1],
+                "job_name": r[2],
+                "status": r[3],
+                "output": r[4],
+                "executed_at": r[5],
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        logging.error("Erro ao listar logs de cronjobs: %s", e)
+        return []
 
 def get_active_cron_jobs() -> List[Dict[str, Any]]:
     """Retorna todos os cronjobs ativos (e que não estejam desativados logicamente)."""
@@ -654,8 +932,8 @@ def update_cron_job(job_id: int, name: Optional[str], cron_expression: Optional[
         new_next_run = job["next_run"]
         if cron_expression:
             cron_expr_clean = cron_expression.strip()
-            # Valida a expressão cron e recalcula o próximo disparo
-            new_next_run = croniter(cron_expr_clean, datetime.now()).get_next(datetime)
+            # Valida a expressão cron e recalcula o próximo disparo em horário de Brasília
+            new_next_run = croniter(cron_expr_clean, now_brt()).get_next(datetime)
             job["cron_expression"] = cron_expr_clean
             job["next_run"] = new_next_run
 
@@ -719,6 +997,7 @@ def generate_sql_dump() -> str:
         "user_profile",        # FK para users
         "users",
         "audio_transcriptions",
+        "cron_job_logs",       # FK para cron_jobs
         "cron_jobs",
         "user_notes",
         "mcp_servers",
@@ -764,6 +1043,7 @@ def generate_sql_dump() -> str:
             sequence_tables = [
                 ("user_notes", "id"),
                 ("cron_jobs", "id"),
+                ("cron_job_logs", "id"),
                 ("audio_transcriptions", "id"),
                 ("chat_history", "id"),
                 ("users", "user_id"),
@@ -1232,7 +1512,14 @@ def seed_default_agents():
 # GERENCIAMENTO DE SERVIDORES MCP (MODEL CONTEXT PROTOCOL)
 # =====================================================================
 
-def save_mcp_server(name: str, url: str, api_key: Optional[str] = None, transport: str = "sse", headers: Optional[Dict[str, Any]] = None) -> bool:
+def save_mcp_server(
+    name: str,
+    url: str,
+    api_key: Optional[str] = None,
+    transport: str = "sse",
+    headers: Optional[Dict[str, Any]] = None,
+    prompt_hint: Optional[str] = None,
+) -> bool:
     """Insere ou atualiza as configurações de um servidor MCP no banco de dados."""
     try:
         clean_name = clean_string(name).strip().lower()
@@ -1240,22 +1527,23 @@ def save_mcp_server(name: str, url: str, api_key: Optional[str] = None, transpor
         clean_key = clean_string(api_key).strip() if api_key else None
         clean_trans = clean_string(transport).strip().lower() or "sse"
         headers_json = json.dumps(headers or {})
+        clean_hint = clean_string(prompt_hint).strip() if prompt_hint is not None else None
         
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO mcp_servers (name, url, api_key, transport, headers, is_active, updated_at)
-                VALUES (%s, %s, %s, %s, %s::jsonb, TRUE, CURRENT_TIMESTAMP)
-                ON CONFLICT (name) DO UPDATE SET
-                    url = EXCLUDED.url,
-                    api_key = EXCLUDED.api_key,
-                    transport = EXCLUDED.transport,
-                    headers = EXCLUDED.headers,
-                    is_active = TRUE,
-                    updated_at = CURRENT_TIMESTAMP
-            """, (clean_name, clean_u, clean_key, clean_trans, headers_json))
-        conn.commit()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO mcp_servers (name, url, api_key, transport, headers, prompt_hint, is_active, updated_at)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, COALESCE(%s, ''), TRUE, CURRENT_TIMESTAMP)
+                    ON CONFLICT (name) DO UPDATE SET
+                        url = EXCLUDED.url,
+                        api_key = EXCLUDED.api_key,
+                        transport = EXCLUDED.transport,
+                        headers = EXCLUDED.headers,
+                        prompt_hint = COALESCE(%s, mcp_servers.prompt_hint),
+                        is_active = TRUE,
+                        updated_at = CURRENT_TIMESTAMP
+                """, (clean_name, clean_u, clean_key, clean_trans, headers_json, clean_hint, clean_hint))
+            conn.commit()
         return True
     except Exception as e:
         logging.error("Erro ao salvar servidor MCP '%s': %s", name, e)
@@ -1267,38 +1555,36 @@ def get_mcp_server(name: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         clean_name = name.strip().lower()
-        conn = get_connection()
-        with conn.cursor() as cur:
-            # 1. Busca exata por nome
-            cur.execute("""
-                SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at
-                FROM mcp_servers
-                WHERE LOWER(name) = %s
-            """, (clean_name,))
-            row = cur.fetchone()
-            
-            # 2. Busca flexível: se não encontrou, busca por variações (ex: flowcrm, flow_crm, crm)
-            if not row:
-                simplified = clean_name.replace("_", "").replace("-", "")
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                # 1. Busca exata por nome
                 cur.execute("""
-                    SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at
+                    SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at, COALESCE(prompt_hint, '')
                     FROM mcp_servers
-                    WHERE REPLACE(REPLACE(LOWER(name), '_', ''), '-', '') = %s
-                       OR LOWER(url) LIKE %s
-                """, (simplified, f"%{clean_name}%"))
+                    WHERE LOWER(name) = %s
+                """, (clean_name,))
                 row = cur.fetchone()
                 
-            # 3. Fallback especial para CRM: se for flowcrm ou crm
-            if not row and ("crm" in clean_name or "flow" in clean_name):
-                cur.execute("""
-                    SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at
-                    FROM mcp_servers
-                    WHERE LOWER(name) LIKE '%crm%' OR LOWER(url) LIKE '%crm%'
-                    ORDER BY id ASC LIMIT 1
-                """)
-                row = cur.fetchone()
-                
-        conn.close()
+                # 2. Busca flexível: se não encontrou, busca por variações (ex: flowcrm, flow_crm, crm)
+                if not row:
+                    simplified = clean_name.replace("_", "").replace("-", "")
+                    cur.execute("""
+                        SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at, COALESCE(prompt_hint, '')
+                        FROM mcp_servers
+                        WHERE REPLACE(REPLACE(LOWER(name), '_', ''), '-', '') = %s
+                           OR LOWER(url) LIKE %s
+                    """, (simplified, f"%{clean_name}%"))
+                    row = cur.fetchone()
+                    
+                # 3. Fallback especial para CRM: se for flowcrm ou crm
+                if not row and ("crm" in clean_name or "flow" in clean_name):
+                    cur.execute("""
+                        SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at, COALESCE(prompt_hint, '')
+                        FROM mcp_servers
+                        WHERE LOWER(name) LIKE '%crm%' OR LOWER(url) LIKE '%crm%'
+                        ORDER BY id ASC LIMIT 1
+                    """)
+                    row = cur.fetchone()
         if not row:
             return None
         return {
@@ -1311,6 +1597,7 @@ def get_mcp_server(name: str) -> Optional[Dict[str, Any]]:
             "is_active": row[6],
             "created_at": row[7],
             "updated_at": row[8],
+            "prompt_hint": row[9] or "",
         }
     except Exception as e:
         logging.error("Erro ao buscar servidor MCP '%s': %s", name, e)
@@ -1319,18 +1606,17 @@ def get_mcp_server(name: str) -> Optional[Dict[str, Any]]:
 def list_mcp_servers(only_active: bool = False) -> List[Dict[str, Any]]:
     """Lista todos os servidores MCP cadastrados."""
     try:
-        conn = get_connection()
-        with conn.cursor() as cur:
-            query = """
-                SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at
-                FROM mcp_servers
-            """
-            if only_active:
-                query += " WHERE is_active = TRUE"
-            query += " ORDER BY name ASC"
-            cur.execute(query)
-            rows = cur.fetchall()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                query = """
+                    SELECT id, name, url, api_key, transport, headers, is_active, created_at, updated_at, COALESCE(prompt_hint, '')
+                    FROM mcp_servers
+                """
+                if only_active:
+                    query += " WHERE is_active = TRUE"
+                query += " ORDER BY name ASC"
+                cur.execute(query)
+                rows = cur.fetchall()
         
         servers = []
         for row in rows:
@@ -1344,6 +1630,7 @@ def list_mcp_servers(only_active: bool = False) -> List[Dict[str, Any]]:
                 "is_active": row[6],
                 "created_at": row[7],
                 "updated_at": row[8],
+                "prompt_hint": row[9] or "",
             })
         return servers
     except Exception as e:

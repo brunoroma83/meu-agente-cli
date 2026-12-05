@@ -414,8 +414,8 @@ async def send_chat_message(req: ChatRequest, _auth: str = Depends(require_auth)
 @app.post("/api/chat/stream")
 async def send_chat_message_stream(req: ChatRequest, _auth: str = Depends(require_auth)):
     """
-    Streaming de resposta via Server-Sent Events (SSE).
-    Envia eventos de status (pensando/executando) e o retorno do agente.
+    Streaming real de resposta via Server-Sent Events (SSE).
+    Encaminha eventos incrementais do AgentRunner (status, tool_start, tool_end, token, failover, response, done).
     """
     if not req.message or not req.message.strip():
         raise HTTPException(status_code=400, detail="A mensagem não pode ser vazia.")
@@ -423,23 +423,33 @@ async def send_chat_message_stream(req: ChatRequest, _auth: str = Depends(requir
     msg = req.message.strip()
 
     async def event_generator():
-        yield f"data: {json.dumps({'type': 'status', 'content': 'Iniciando agente e analisando prompt...'})}\n\n"
-        await asyncio.sleep(0.05)
-        
+        loop = asyncio.get_running_loop()
+        event_queue: asyncio.Queue = asyncio.Queue()
+        sentinel = object()
+
+        def _worker():
+            try:
+                for evt in agent.process_agent_turn_events(msg):
+                    loop.call_soon_threadsafe(event_queue.put_nowait, evt)
+            except Exception as e:
+                logger.exception("Erro no streaming do agente")
+                loop.call_soon_threadsafe(
+                    event_queue.put_nowait,
+                    {"type": "error", "content": f"⚠️ Erro durante o processamento: {str(e)}"},
+                )
+                loop.call_soon_threadsafe(event_queue.put_nowait, {"type": "done"})
+            finally:
+                loop.call_soon_threadsafe(event_queue.put_nowait, sentinel)
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_worker))
         try:
-            # Notifica que está no loop de pensamento
-            yield f"data: {json.dumps({'type': 'status', 'content': 'Processando turno do agente e verificando ferramentas...'})}\n\n"
-            
-            # Executa o processamento do turno
-            response = await asyncio.to_thread(agent.process_agent_turn_silent, msg)
-            
-            yield f"data: {json.dumps({'type': 'response', 'content': response})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-        except Exception as e:
-            logger.exception("Erro no streaming do agente")
-            err_msg = f"⚠️ Erro durante o processamento: {str(e)}"
-            yield f"data: {json.dumps({'type': 'error', 'content': err_msg})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            while True:
+                item = await event_queue.get()
+                if item is sentinel:
+                    break
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        finally:
+            await worker_task
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -726,6 +736,29 @@ async def delete_cron_job(job_id: int, _auth: str = Depends(require_auth)):
         return {"success": success, "message": f"Cron job #{job_id} excluído."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/cron/logs")
+async def get_cron_job_logs(job_id: Optional[int] = Query(None), limit: int = Query(20, ge=1, le=200), _auth: str = Depends(require_auth)):
+    """Retorna os logs de execução dos cron jobs a partir da tabela dedicada cron_job_logs."""
+    try:
+        logs = db.list_cron_job_logs(job_id=job_id, limit=limit)
+        data = [
+            {
+                "id": l["id"],
+                "job_id": l["job_id"],
+                "job_name": l["job_name"],
+                "status": l["status"],
+                "output": l["output"],
+                "executed_at": l["executed_at"].strftime("%d/%m/%Y %H:%M:%S")
+                if hasattr(l["executed_at"], "strftime")
+                else str(l["executed_at"]),
+            }
+            for l in logs
+        ]
+        return {"logs": data}
+    except Exception as e:
+        logger.error(f"Erro ao listar logs de cron jobs: {e}")
+        return {"logs": [], "error": str(e)}
 
 # =====================================================================
 # APIS DE AGENTES ESPECIALISTAS (AGENT HUB)

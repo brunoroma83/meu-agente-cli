@@ -2,7 +2,8 @@ import os
 import httpx
 import json
 import re
-from typing import List, Dict, Any, Generator, Optional
+from contextvars import ContextVar
+from typing import List, Dict, Any, Generator, Optional, Callable
 from meu_agente_cli.config import get_lm_studio_url, clean_string
 
 from pathlib import Path
@@ -124,21 +125,28 @@ class LLMProviderError(Exception):
         super().__init__(message)
         self.status_code = status_code
 
-_failover_callback = None
+_failover_callback_var: ContextVar[Optional[Callable]] = ContextVar("llm_failover_callback", default=None)
 
 def set_failover_callback(cb):
-    """Define um callback chamado quando ocorre failover: cb(primary_prov, primary_model, backup_prov, backup_model, error_reason)."""
-    global _failover_callback
-    _failover_callback = cb
+    """Define um callback isolado por contexto/thread chamado quando ocorre failover: cb(primary_prov, primary_model, backup_prov, backup_model, error_reason)."""
+    return _failover_callback_var.set(cb)
+
+def reset_failover_callback(token=None):
+    """Restaura o callback de failover para o valor anterior do contexto."""
+    if token is not None:
+        _failover_callback_var.reset(token)
+    else:
+        _failover_callback_var.set(None)
 
 def notify_failover(p_prov: str, p_mod: str, b_prov: str, b_mod: str, reason: str):
-    """Notifica nos logs e via callback sobre o failover acionado."""
+    """Notifica nos logs e via callback de contexto sobre o failover acionado."""
     import logging
     logging.warning("⚠️ Failover de LLM acionado! Principal (%s - %s) falhou: %s. Alternando para Backup (%s - %s).",
                     p_prov, p_mod, reason, b_prov, b_mod)
-    if _failover_callback:
+    cb = _failover_callback_var.get()
+    if cb:
         try:
-            _failover_callback(p_prov, p_mod, b_prov, b_mod, reason)
+            cb(p_prov, p_mod, b_prov, b_mod, reason)
         except Exception:
             pass
 

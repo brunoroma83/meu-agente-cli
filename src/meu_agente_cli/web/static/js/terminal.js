@@ -342,6 +342,17 @@ async function submitTerminalPrompt() {
             const data = JSON.parse(line.substring(6));
             if (data.type === 'status') {
               updateStatusTicker(`- ${data.content}`);
+            } else if (data.type === 'tool_start') {
+              updateStatusTicker(`⚙ executando ${data.tool || 'ferramenta'}...`);
+            } else if (data.type === 'tool_end') {
+              updateStatusTicker(`✓ ${data.tool || 'ferramenta'} concluída | formulando resposta...`);
+            } else if (data.type === 'failover') {
+              updateStatusTicker(`⚠ failover LLM -> ${data.backup || 'backup'}`);
+            } else if (data.type === 'token') {
+              finalContent += data.content || '';
+              contentEl.innerHTML = formatTerminalMarkdown(finalContent);
+              state.lastAssistantResponse = finalContent;
+              scrollToBottom();
             } else if (data.type === 'response') {
               finalContent = data.content;
               contentEl.innerHTML = formatTerminalMarkdown(finalContent);

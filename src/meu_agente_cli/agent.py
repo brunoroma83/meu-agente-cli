@@ -1,6 +1,6 @@
 import getpass
 import json
-from typing import Any
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.markdown import Markdown
@@ -127,6 +127,9 @@ def handle_cli_tool_execution(command: str, console: Console) -> str:
     return f"Código de saída: {code}\nStdout: {out}\nStderr: {err}"
 
 
+TOOL_PREFIXES = ("{", "```", "<tool_call", "<|tool_call", "call:", "<function", "[TOOL_CALL", "[call:")
+
+
 def _format_user_input_for_db(user_input: Any) -> str:
     """Extrai texto limpo de mensagens multimodais para salvar no histórico do banco."""
     if isinstance(user_input, list):
@@ -138,10 +141,285 @@ def _format_user_input_for_db(user_input: Any) -> str:
         return clean or "[Imagem / Mídia enviada]"
     return str(user_input)
 
+
+class AgentRunner:
+    """
+    Orquestrador unificado de turnos do agente (CLI, Web SSE, Telegram e Scheduler).
+    Centraliza montagem de contexto, proteção anti-loop, fallback de TTS, persistência
+    de histórico e streaming especulativo de tokens.
+    """
+
+    def __init__(
+        self,
+        console: Optional[Console] = None,
+        allow_interactive: bool = False,
+        use_sys_prompt: bool = True,
+        use_history: bool = True,
+        save_history: bool = True,
+        max_turns: int = 10,
+        failover_callback: Optional[Callable] = None,
+    ):
+        self.console = console or Console(color_system=None, force_terminal=False)
+        self.allow_interactive = allow_interactive
+        self.use_sys_prompt = use_sys_prompt
+        self.use_history = use_history
+        self.save_history = save_history
+        self.max_turns = max_turns
+        self.failover_callback = failover_callback
+
+    def _build_messages(self, user_input: Any) -> List[Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = []
+        if self.use_sys_prompt:
+            messages.append({"role": "system", "content": llm.SYSTEM_PROMPT})
+        else:
+            messages.append({
+                "role": "system",
+                "content": "Você é um assistente de engenharia clínica que analisa questões e responde de forma objetiva",
+            })
+        if self.use_history:
+            history_limit = db.get_chat_history_limit()
+            history = db.get_chat_history(limit=history_limit)
+            for sender, msg in history:
+                messages.append({"role": sender, "content": msg})
+        messages.append({"role": "user", "content": user_input})
+        return messages
+
+    def _persist_turn(self, user_input: Any, assistant_text: str) -> None:
+        if not self.save_history:
+            return
+        db.save_chat_message("user", _format_user_input_for_db(user_input))
+        db.save_chat_message("assistant", assistant_text)
+        check_and_trigger_memory_extraction()
+
+    @staticmethod
+    def _format_tts_fallback(executed_args: dict, executed_results: dict, tool_name: str = "tts_tool") -> str:
+        last_res = executed_results.get(tool_name, "")
+        narrated = executed_args.get("tts_tool", {}).get("text", "") if tool_name == "tts_tool" else ""
+        if narrated:
+            return f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{last_res}"
+        if tool_name == "tts_tool":
+            return f"🎙️ O áudio foi gerado com sucesso!\n\n{last_res}"
+        return f"🎙️ Tarefa de '{tool_name}' concluída com sucesso!\n\n{last_res}"
+
+    @staticmethod
+    def _check_loop_guard(
+        tool_name: str,
+        executed_tools: List[str],
+        executed_results: Dict[str, str],
+        executed_args: Dict[str, Any],
+    ) -> Optional[str]:
+        if tool_name in executed_tools and tool_name in ("tts_tool", "manage_agents_tool"):
+            return AgentRunner._format_tts_fallback(executed_args, executed_results, tool_name)
+        if executed_tools.count(tool_name) >= 2:
+            last_res = executed_results.get(tool_name, "")
+            return f"A ferramenta '{tool_name}' já foi executada.\n\n{last_res}"
+        return None
+
+    @staticmethod
+    def _append_tool_feedback(messages: List[Dict[str, Any]], response_text: str, tool_name: str, tool_result: str) -> None:
+        messages.append({"role": "assistant", "content": response_text})
+        messages.append({
+            "role": "user",
+            "content": (
+                f"Resultado da ferramenta {tool_name}:\n{tool_result}\n\n"
+                f"[INSTRUÇÃO DO SISTEMA: A ferramenta '{tool_name}' já foi executada com sucesso e concluiu sua tarefa. "
+                f"NÃO gere blocos JSON e NÃO chame a ferramenta '{tool_name}' novamente. "
+                f"Agora formule e entregue sua resposta final ao usuário diretamente em texto formatado.]"
+            ),
+        })
+
+    def run_stream(self, user_input: Any) -> Generator[Dict[str, Any], None, None]:
+        """
+        Executa o loop do agente emitindo eventos estruturados em tempo real
+        (status, token, tool_start, tool_end, failover, response, error, done).
+        """
+        failover_events: List[Dict[str, Any]] = []
+
+        def _on_failover(p_prov, p_mod, b_prov, b_mod, reason):
+            evt = {
+                "type": "failover",
+                "content": f"LLM Principal ({p_prov.upper()} - {p_mod}) falhou: {reason}. Usando backup {b_prov.upper()} ({b_mod}).",
+                "primary": f"{p_prov}:{p_mod}",
+                "backup": f"{b_prov}:{b_mod}",
+                "reason": reason,
+            }
+            failover_events.append(evt)
+            if self.failover_callback:
+                try:
+                    self.failover_callback(p_prov, p_mod, b_prov, b_mod, reason)
+                except Exception:
+                    pass
+
+        cb_token = llm.set_failover_callback(_on_failover)
+        try:
+            model = db.get_setting("active_model", "google/gemma-4-31b-qat")
+            messages = self._build_messages(user_input)
+            executed_tools: List[str] = []
+            executed_results: Dict[str, str] = {}
+            executed_args: Dict[str, Any] = {}
+
+            for turn in range(self.max_turns):
+                yield {"type": "status", "content": "Pensando..." if turn == 0 else "Formulando resposta..."}
+                stream_gen = llm.chat_completion(model, messages, stream=True)
+
+                # Consumo especulativo para distinguir chamada de ferramenta vs texto normal
+                buffer = ""
+                is_tool = False
+                streamed_text = False
+                full_content = ""
+
+                for chunk in stream_gen:
+                    while failover_events:
+                        yield failover_events.pop(0)
+                    buffer += chunk
+                    stripped = buffer.lstrip()
+
+                    if stripped.startswith(TOOL_PREFIXES):
+                        is_tool = True
+                        for rest in stream_gen:
+                            buffer += rest
+                        break
+
+                    is_candidate_prefix = any(prefix.startswith(stripped) for prefix in TOOL_PREFIXES)
+                    if is_candidate_prefix and len(stripped) < 15:
+                        continue
+
+                    if len(stripped) >= 3:
+                        streamed_text = True
+                        full_content = buffer
+                        yield {"type": "token", "content": buffer}
+                        for rest in stream_gen:
+                            while failover_events:
+                                yield failover_events.pop(0)
+                            full_content += rest
+                            yield {"type": "token", "content": rest}
+                        break
+                else:
+                    while failover_events:
+                        yield failover_events.pop(0)
+                    stripped = buffer.lstrip()
+                    if stripped.startswith(TOOL_PREFIXES) or llm.parse_tool_call(buffer):
+                        is_tool = True
+                    else:
+                        full_content = buffer
+                        if buffer:
+                            streamed_text = True
+                            yield {"type": "token", "content": buffer}
+
+                response_text = buffer if is_tool else full_content
+                tool_call = llm.parse_tool_call(response_text)
+
+                if not is_tool and not tool_call:
+                    self._persist_turn(user_input, response_text)
+                    yield {"type": "response", "content": response_text, "streamed": streamed_text}
+                    yield {"type": "done"}
+                    return
+
+                if not tool_call:
+                    # Parecia ferramenta, mas não era JSON válido: entrega como texto
+                    self._persist_turn(user_input, response_text)
+                    yield {"type": "response", "content": response_text, "streamed": False}
+                    yield {"type": "done"}
+                    return
+
+                tool_name = tool_call.get("tool")
+                args = tool_call.get("args", {})
+                logging.info("Agente acionou ferramenta '%s' com args: %s", tool_name, args)
+
+                guard_msg = self._check_loop_guard(tool_name, executed_tools, executed_results, executed_args)
+                if guard_msg is not None:
+                    self._persist_turn(user_input, guard_msg)
+                    yield {"type": "response", "content": guard_msg, "streamed": False}
+                    yield {"type": "done"}
+                    return
+
+                yield {"type": "tool_start", "tool": tool_name, "args": args, "content": f"Executando ferramenta: {tool_name}..."}
+                tool_result = execute_tool_by_name(tool_name, args, self.console, allow_interactive=self.allow_interactive)
+                logging.info("Resultado de '%s': %s", tool_name, str(tool_result)[:300])
+                executed_tools.append(tool_name)
+                executed_results[tool_name] = tool_result
+                executed_args[tool_name] = args
+                yield {"type": "tool_end", "tool": tool_name, "content": f"Ferramenta {tool_name} concluída."}
+
+                self._append_tool_feedback(messages, response_text, tool_name, tool_result)
+
+            # Limite de iterações atingido
+            if "tts_tool" in executed_tools:
+                fallback_msg = self._format_tts_fallback(executed_args, executed_results, "tts_tool")
+                self._persist_turn(user_input, fallback_msg)
+                yield {"type": "response", "content": fallback_msg, "streamed": False}
+            else:
+                yield {"type": "error", "content": "Erro: Limite de iterações excedido pelo agente (loop de ferramentas)."}
+            yield {"type": "done"}
+        finally:
+            llm.reset_failover_callback(cb_token)
+
+    def run_sync(self, user_input: Any) -> str:
+        """Executa o turno de forma síncrona (não-streaming), ideal para Telegram e Scheduler."""
+        cb_token = llm.set_failover_callback(self.failover_callback) if self.failover_callback else None
+        try:
+            model = db.get_setting("active_model", "google/gemma-4-31b-qat")
+            messages = self._build_messages(user_input)
+            executed_tools: List[str] = []
+            executed_results: Dict[str, str] = {}
+            executed_args: Dict[str, Any] = {}
+
+            for _turn in range(self.max_turns):
+                response_text = llm.chat_completion(model, messages, stream=False)
+                tool_call = llm.parse_tool_call(response_text)
+
+                if not tool_call:
+                    self._persist_turn(user_input, response_text)
+                    return response_text
+
+                tool_name = tool_call.get("tool")
+                args = tool_call.get("args", {})
+                logging.info("Agente acionou ferramenta '%s' com args: %s", tool_name, args)
+
+                guard_msg = self._check_loop_guard(tool_name, executed_tools, executed_results, executed_args)
+                if guard_msg is not None:
+                    self._persist_turn(user_input, guard_msg)
+                    return guard_msg
+
+                tool_result = execute_tool_by_name(tool_name, args, self.console, allow_interactive=self.allow_interactive)
+                logging.info("Resultado de '%s': %s", tool_name, str(tool_result)[:300])
+                executed_tools.append(tool_name)
+                executed_results[tool_name] = tool_result
+                executed_args[tool_name] = args
+
+                self._append_tool_feedback(messages, response_text, tool_name, tool_result)
+
+            if "tts_tool" in executed_tools:
+                final_msg = self._format_tts_fallback(executed_args, executed_results, "tts_tool")
+                self._persist_turn(user_input, final_msg)
+                return final_msg
+
+            return "Erro: O agente excedeu o limite de pensamentos (loop de ferramentas)."
+        finally:
+            if cb_token is not None:
+                llm.reset_failover_callback(cb_token)
+
+
+def process_agent_turn_events(
+    user_input: Any,
+    use_sys_prompt: bool = True,
+    use_history: bool = True,
+    max_turns: int = 10,
+) -> Generator[Dict[str, Any], None, None]:
+    """Atalho para streaming de eventos estruturados (usado pela rota SSE da API Web)."""
+    runner = AgentRunner(
+        allow_interactive=False,
+        use_sys_prompt=use_sys_prompt,
+        use_history=use_history,
+        save_history=True,
+        max_turns=max_turns,
+    )
+    yield from runner.run_stream(user_input)
+
+
 def process_agent_turn(user_input: str, console: Console) -> None:
     """
-    Executa um turno completo de pensamento do agente.
-    Monta histórico, interage com LLM, trata ferramentas e exibe streaming.
+    Executa um turno completo de pensamento do agente no terminal CLI com streaming Rich Markdown.
     """
     def on_failover(p_prov, p_mod, b_prov, b_mod, reason):
         console.print(Panel(
@@ -151,116 +429,57 @@ def process_agent_turn(user_input: str, console: Console) -> None:
             title="Failover Automático de LLM",
             border_style="yellow"
         ))
-    llm.set_failover_callback(on_failover)
 
-    model = db.get_setting("active_model", "google/gemma-4-31b-qat")
-    
-    # Carrega histórico recente usando o limite configurado (padrão: 4)
-    history_limit = db.get_chat_history_limit()
-    history = db.get_chat_history(limit=history_limit)
-    
-    # Monta a estrutura de mensagens para o LLM
-    messages = []
-    messages.append({"role": "system", "content": llm.SYSTEM_PROMPT})
-    for sender, msg in history:
-        messages.append({"role": sender, "content": msg})
-    messages.append({"role": "user", "content": user_input})
-    
-    max_turns = 5
-    executed_tools = []
-    executed_results = {}
-    executed_args = {}
-    for turn in range(max_turns):
-        # Exibe spinner discreto enquanto aguarda tokens iniciais
-        with console.status("[bold blue]Pensando...", spinner="dots"):
-            stream_gen = llm.chat_completion(model, messages, stream=True)
-            
-        # Consome de forma especulativa (stream se texto, consome se tool)
-        is_tool, response_text = process_stream_speculative(stream_gen, console)
-        
-        # Tenta extrair qualquer chamada de ferramenta contida na resposta (mesmo com texto introdutório)
-        tool_call = llm.parse_tool_call(response_text)
-        
-        if not is_tool and not tool_call:
-            # Resposta direta ao usuário concluída (sem ferramenta encontrada)
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", response_text)
-            console.print()  # Quebra de linha final
-            check_and_trigger_memory_extraction()
-            break
-            
-        # Trata chamada de ferramenta
-        if not tool_call:
-            # Se falhou no parser de JSON mas parecia tool, exibe como texto
-            console.print(response_text)
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", response_text)
-            console.print()
-            check_and_trigger_memory_extraction()
-            break
-            
-        tool_name = tool_call.get("tool")
-        args = tool_call.get("args", {})
+    runner = AgentRunner(
+        console=console,
+        allow_interactive=True,
+        use_sys_prompt=True,
+        use_history=True,
+        save_history=True,
+        max_turns=5,
+        failover_callback=on_failover,
+    )
 
-        # Trava anti-loop: se a mesma ferramenta já foi executada neste turno
-        if tool_name in executed_tools and tool_name in ("tts_tool", "manage_agents_tool"):
-            last_res = executed_results.get(tool_name, "")
-            narrated = executed_args.get("tts_tool", {}).get("text", "") if tool_name == "tts_tool" else ""
-            if narrated:
-                final_text = f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{last_res}"
-            else:
-                final_text = f"🎙️ Tarefa de '{tool_name}' concluída com sucesso!\n\n{last_res}"
-            console.print(render_agent_response(final_text))
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", final_text)
-            console.print()
-            check_and_trigger_memory_extraction()
-            break
+    live_display: Optional[Live] = None
+    streamed_buf = ""
 
-        if executed_tools.count(tool_name) >= 2:
-            last_res = executed_results.get(tool_name, "")
-            final_text = f"A ferramenta '{tool_name}' já foi executada.\n\n{last_res}"
-            console.print(render_agent_response(final_text))
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", final_text)
-            console.print()
-            check_and_trigger_memory_extraction()
-            break
-        
-        # Exibe progresso da ferramenta
-        console.print(f"\n[bold blue][Tool][/bold blue] Chamando: [yellow]{tool_name}[/yellow]...")
-        
-        # Executa a ferramenta
-        tool_result = execute_tool_by_name(tool_name, args, console, allow_interactive=True)
-        executed_tools.append(tool_name)
-        executed_results[tool_name] = tool_result
-        executed_args[tool_name] = args
-            
-        console.print(f"[bold blue][Tool Resultado][/bold blue] Finalizado.")
-        
-        # Alimenta o histórico do LLM para a próxima rodada com instrução explícita
-        messages.append({"role": "assistant", "content": response_text})
-        messages.append({
-            "role": "user",
-            "content": (
-                f"Resultado da ferramenta {tool_name}:\n{tool_result}\n\n"
-                f"[INSTRUÇÃO DO SISTEMA: A ferramenta '{tool_name}' já foi executada com sucesso e concluiu sua tarefa. "
-                f"NÃO gere blocos JSON e NÃO chame a ferramenta '{tool_name}' novamente. "
-                f"Agora formule e entregue sua resposta final ao usuário diretamente em texto formatado.]"
-            )
-        })
-    else:
-        if "tts_tool" in executed_tools:
-            narrated = executed_args.get("tts_tool", {}).get("text", "")
-            if narrated:
-                fallback_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{executed_results.get('tts_tool', '')}"
-            else:
-                fallback_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n{executed_results.get('tts_tool', '')}"
-            console.print(render_agent_response(fallback_msg))
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", fallback_msg)
-        else:
-            console.print("[red]Erro: Limite de iterações excedido pelo agente (loop de ferramentas).[/red]")
+    def _stop_live():
+        nonlocal live_display
+        if live_display is not None:
+            live_display.__exit__(None, None, None)
+            live_display = None
+
+    try:
+        for event in runner.run_stream(user_input):
+            etype = event.get("type")
+            if etype == "token":
+                streamed_buf += event.get("content", "")
+                if live_display is None:
+                    live_display = Live(
+                        render_agent_response(streamed_buf),
+                        console=console,
+                        refresh_per_second=8,
+                        auto_refresh=False,
+                    )
+                    live_display.__enter__()
+                live_display.update(render_agent_response(streamed_buf))
+                live_display.refresh()
+            elif etype == "tool_start":
+                _stop_live()
+                streamed_buf = ""
+                console.print(f"\n[bold blue][Tool][/bold blue] Chamando: [yellow]{event.get('tool')}[/yellow]...")
+            elif etype == "tool_end":
+                console.print("[bold blue][Tool Resultado][/bold blue] Finalizado.")
+            elif etype == "response":
+                _stop_live()
+                if not event.get("streamed"):
+                    console.print(render_agent_response(event.get("content", "")))
+                console.print()
+            elif etype == "error":
+                _stop_live()
+                console.print(f"[red]{event.get('content', 'Erro desconhecido.')}[/red]")
+    finally:
+        _stop_live()
 
 def execute_tool_by_name(tool_name: str, args: dict, console: Console, allow_interactive: bool = True) -> str:
     """Executa a ferramenta solicitada e retorna o resultado formatado em texto."""
@@ -341,100 +560,19 @@ def execute_tool_by_name(tool_name: str, args: dict, console: Console, allow_int
     except Exception as e:
         return f"Erro na execução da ferramenta '{tool_name}': {str(e)}"
 
-def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_history:bool=True) -> str:
+def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_history: bool = True) -> str:
     """
     Executa um turno completo de pensamento do agente de forma silenciosa.
     Ideal para integrações como Telegram, onde não queremos poluir o console do sistema.
     """
-    model = db.get_setting("active_model", "google/gemma-4-31b-qat")
-    history_limit = db.get_chat_history_limit()
-    history = db.get_chat_history(limit=history_limit)
-    
-    # Cria uma instância de Console isolada para passar aos métodos que exigem assinatura
-    silent_console = Console(color_system=None, force_terminal=False)
-    
-    messages = []
-    if use_sys_prompt:
-        messages.append({"role": "system", "content": llm.SYSTEM_PROMPT})
-    else:
-        messages.append({"role": "system", "content": "Você é um assistente de engenharia clínica que analisa questões e responde de forma objetiva"})
-    if use_history:
-        for sender, msg in history:
-            messages.append({"role": sender, "content": msg})
-    messages.append({"role": "user", "content": user_input})
-    
-    max_turns = 10
-    executed_tools = []
-    executed_results = {}
-    executed_args = {}
-    for turn in range(max_turns):
-        # Conversa síncrona com o LLM (sem streaming)
-        response_text = llm.chat_completion(model, messages, stream=False)
-        tool_call = llm.parse_tool_call(response_text)
-        
-        if not tool_call:
-            # Resposta final do agente
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", response_text)
-            check_and_trigger_memory_extraction()
-            return response_text
-            
-        tool_name = tool_call.get("tool")
-        args = tool_call.get("args", {})
-        logging.info("Agente acionou ferramenta '%s' com args: %s", tool_name, args)
-
-        # Trava anti-loop: se a mesma ferramenta já foi executada neste turno
-        if tool_name in executed_tools and tool_name in ("tts_tool", "manage_agents_tool"):
-            last_res = executed_results.get(tool_name, "")
-            narrated = executed_args.get("tts_tool", {}).get("text", "") if tool_name == "tts_tool" else ""
-            if narrated:
-                final_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{last_res}"
-            else:
-                final_msg = f"🎙️ Tarefa de '{tool_name}' concluída com sucesso!\n\n{last_res}"
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", final_msg)
-            check_and_trigger_memory_extraction()
-            return final_msg
-
-        if executed_tools.count(tool_name) >= 2:
-            last_res = executed_results.get(tool_name, "")
-            final_msg = f"A ferramenta '{tool_name}' já foi executada.\n\nResultado:\n{last_res}"
-            db.save_chat_message("user", _format_user_input_for_db(user_input))
-            db.save_chat_message("assistant", final_msg)
-            check_and_trigger_memory_extraction()
-            return final_msg
-        
-        # Executa a ferramenta de forma não-interativa (allow_interactive=False)
-        tool_result = execute_tool_by_name(tool_name, args, silent_console, allow_interactive=False)
-        logging.info("Resultado de '%s': %s", tool_name, str(tool_result)[:300])
-        executed_tools.append(tool_name)
-        executed_results[tool_name] = tool_result
-        executed_args[tool_name] = args
-        
-        # Alimenta o contexto com a execução e o resultado para a próxima iteração do modelo
-        messages.append({"role": "assistant", "content": response_text})
-        messages.append({
-            "role": "user",
-            "content": (
-                f"Resultado da ferramenta {tool_name}:\n{tool_result}\n\n"
-                f"[INSTRUÇÃO DO SISTEMA: A ferramenta '{tool_name}' já foi executada com sucesso e concluiu sua tarefa. "
-                f"NÃO gere blocos JSON e NÃO chame a ferramenta '{tool_name}' novamente. "
-                f"Agora formule e entregue sua resposta final ao usuário diretamente em texto formatado.]"
-            )
-        })
-        
-    if "tts_tool" in executed_tools:
-        narrated = executed_args.get("tts_tool", {}).get("text", "")
-        if narrated:
-            final_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{executed_results.get('tts_tool', '')}"
-        else:
-            final_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n{executed_results.get('tts_tool', '')}"
-        db.save_chat_message("user", _format_user_input_for_db(user_input))
-        db.save_chat_message("assistant", final_msg)
-        check_and_trigger_memory_extraction()
-        return final_msg
-
-    return "Erro: O agente excedeu o limite de pensamentos (loop de ferramentas)."
+    runner = AgentRunner(
+        allow_interactive=False,
+        use_sys_prompt=use_sys_prompt,
+        use_history=use_history,
+        save_history=True,
+        max_turns=10,
+    )
+    return runner.run_sync(user_input)
 
 def run_silent_memory_extraction(user_name: str) -> None:
     """Analisa o histórico recente e atualiza o perfil do usuário em segundo plano."""

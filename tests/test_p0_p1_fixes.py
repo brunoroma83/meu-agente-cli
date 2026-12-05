@@ -97,22 +97,41 @@ class TestP0StabilityFixes(unittest.TestCase):
 
     def test_scheduler_marks_invalid_cron_as_error_instead_of_looping(self):
         past = datetime.now() - timedelta(minutes=5)
-        bad_job = {
-            "id": 99,
-            "name": "Job Quebrado",
-            "cron_expression": "INVALID CRON EXPR",
-            "next_run": past,
-            "last_run": None,
-            "task_prompt": "teste",
-            "status": "active",
-        }
-        with mock.patch("meu_agente_cli.db.get_active_cron_jobs", return_value=[bad_job]), \
-             mock.patch("meu_agente_cli.db.update_cron_job_status") as mock_status, \
-             mock.patch("meu_agente_cli.db.update_cron_job_runs") as mock_runs:
-            asyncio.run(scheduler.check_and_run_jobs())
+        bad_row = (99, "Job Quebrado", "INVALID CRON EXPR", past, None, "teste", "active")
+        executed_sql = []
 
-        mock_status.assert_called_once_with(99, "error")
-        mock_runs.assert_not_called()
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query, params=None):
+                executed_sql.append((query, params))
+
+            def fetchall(self):
+                return [bad_row]
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                pass
+
+        with mock.patch("meu_agente_cli.db.get_connection", return_value=FakeConn()):
+            claimed = db.claim_due_cron_jobs(now=datetime.now())
+
+        self.assertEqual(claimed, [])
+        self.assertTrue(any("FOR UPDATE SKIP LOCKED" in q for q, _ in executed_sql))
+        self.assertTrue(any("status = 'error'" in q and p == (99,) for q, p in executed_sql))
 
     def test_update_cron_job_recalculates_next_run(self):
         old_next = datetime(2026, 1, 1, 0, 0, 0)

@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import logging
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -98,21 +99,18 @@ def synthesize_speech(
     set_last_generated_audio(res_path)
     return res_path
 
-# Armazena em memória o último arquivo de áudio gerado para entrega direta por clientes como Telegram
-_last_generated_audio: Optional[str] = None
+# Armazena por contexto/thread o último arquivo de áudio gerado para entrega direta (evita race condition)
+_last_generated_audio_var: ContextVar[Optional[str]] = ContextVar("tts_last_generated_audio", default=None)
 
 def set_last_generated_audio(path: str):
-    global _last_generated_audio
-    _last_generated_audio = path
+    _last_generated_audio_var.set(path)
 
 def get_last_generated_audio() -> Optional[str]:
-    global _last_generated_audio
-    return _last_generated_audio
+    return _last_generated_audio_var.get()
 
 def pop_last_generated_audio() -> Optional[str]:
-    """Retorna e limpa o caminho do último áudio sintetizado."""
-    global _last_generated_audio
-    path = _last_generated_audio
-    _last_generated_audio = None
+    """Retorna e limpa o caminho do último áudio sintetizado no contexto atual."""
+    path = _last_generated_audio_var.get()
+    _last_generated_audio_var.set(None)
     return path
 
