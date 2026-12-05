@@ -79,7 +79,7 @@
           <div class="status-header">System</div>
           <div class="status-row">
             <span>Gateway Status:</span>
-            <span class="status-badge running"><span class="pulse-dot"></span> Running</span>
+            <span id="gateway-status-badge" class="status-badge running"><span class="pulse-dot"></span> Running</span>
           </div>
           <div class="status-row">
             <span>Active Sessions:</span>
@@ -401,9 +401,30 @@
               </tbody>
             </table>
           </div>
+          <div class="terminal-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+              <h3 style="margin:0;">Histórico de Execuções (cron_job_logs)</h3>
+              <button id="btn-refresh-cron-logs" class="terminal-btn-small" type="button">Atualizar Logs 🔄</button>
+            </div>
+            <div class="table-responsive">
+              <table class="terminal-table">
+                <thead>
+                  <tr>
+                    <th style="width:70px;">ID</th>
+                    <th>Tarefa</th>
+                    <th style="width:100px;">Status</th>
+                    <th style="width:165px;">Executado em</th>
+                    <th>Saída</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-cron-logs">
+                  <tr><td colspan="5" class="text-center" style="color:var(--text-muted);">Nenhum log carregado.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
-
       <!-- VIEW: LOGS DO SISTEMA -->
       <section id="view-logs" class="view-panel">
         <div class="view-container">
@@ -433,6 +454,81 @@
           </div>
           <div class="skills-grid" id="skills-catalog-grid">
             <!-- Populado via JS -->
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: SESSIONS -->
+      <section id="view-sessions" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>▤ Sessões &amp; Histórico de Chat</h2>
+            <p>Gerencie a janela de contexto ativa do agente no PostgreSQL.</p>
+          </div>
+          <div class="terminal-card">
+            <div id="sessions-overview-box" style="margin-bottom:12px; color:var(--text-muted);">Carregando informações da sessão...</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="btn-open-active-chat" class="terminal-btn primary" type="button">Abrir Chat Ativo &gt;</button>
+              <button id="btn-clear-session-view" class="terminal-btn" type="button">Limpar Histórico 🗑️</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: CHANNELS -->
+      <section id="view-channels" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>📡 Canais Conectados</h2>
+            <p>Visão consolidada dos canais de atendimento do Meu Agente CLI.</p>
+          </div>
+          <div class="skills-grid" id="channels-status-grid">
+            <div style="color:var(--text-muted);">Carregando status dos canais...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: CONFIG -->
+      <section id="view-config" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>⚙ Configuração do Runtime</h2>
+            <p>Resumo de provedor LLM, failover automático, segurança e limites ativos (sem expor segredos).</p>
+          </div>
+          <div class="terminal-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+              <h3 style="margin:0;">Parâmetros Ativos</h3>
+              <button id="btn-refresh-config" class="terminal-btn-small" type="button">Atualizar 🔄</button>
+            </div>
+            <pre class="terminal-code-box" id="config-summary-box">Carregando configurações...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: DOCUMENTATION -->
+      <section id="view-docs" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>📖 Documentação Rápida</h2>
+            <p>Referência dos principais comandos do Terminal Web, CLI e Telegram.</p>
+          </div>
+          <div class="terminal-card">
+            <h3>Comandos Principais</h3>
+            <pre class="terminal-code-box">Terminal Web:
+  /clear        Limpa o histórico da conversa
+  /tools        Abre o catálogo de ferramentas nativas
+  /mcp          Abre o gerenciamento de servidores MCP
+  Ctrl+L        Limpa a tela do terminal
+  ↑ / ↓         Navega no histórico de comandos digitados
+
+Console CLI &amp; Telegram:
+  /agent        Lista e alterna agentes especialistas (ex: /agent use estudo)
+  /mcp          Gerencia integrações MCP (/mcp list, /mcp add, /mcp test, /mcp sync)
+  /models       Configura LLM Principal e LLM de Backup (failover automático)
+  /status       Mostra status do LLM, agente ativo e modo de segurança
+  /notes        Lista a memória persistente no PostgreSQL
+  /cron         Gerencia subagentes agendados (logs gravados em cron_job_logs)
+  /safe         Ativa Modo Seguro (comandos restritos à whitelist RSA)</pre>
           </div>
         </div>
       </section>

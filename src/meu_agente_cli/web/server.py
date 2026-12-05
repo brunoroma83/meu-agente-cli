@@ -30,6 +30,7 @@ import meu_agente_cli.agent as agent
 import meu_agente_cli.llm as llm
 import meu_agente_cli.tools as tools
 import meu_agente_cli.security as security
+import meu_agente_cli.config as app_config
 import meu_agente_cli.logger as agent_logger
 from meu_agente_cli.config import CONFIG_DIR
 
@@ -302,7 +303,10 @@ async def get_system_status(_auth: str = Depends(require_auth)):
     try:
         active_slug = db.get_active_agent_slug()
         active_agent = db.get_agent(active_slug) if active_slug else None
+        active_provider = db.get_setting("llm_provider", "lm_studio")
         active_model = db.get_setting("active_model", "google/gemma-4-31b-qat")
+        backup_cfg = db.get_backup_llm_config()
+        history_limit = db.get_chat_history_limit()
         history = db.get_chat_history(limit=100)
         
         # Teste rápido de conectividade do LLM fora do event loop (respeitando retorno booleano)
@@ -318,8 +322,18 @@ async def get_system_status(_auth: str = Depends(require_auth)):
                 "name": active_agent.get("name", "Geral") if active_agent else "Geral",
                 "icon": active_agent.get("icon", "🤖") if active_agent else "🤖"
             },
+            "llm_provider": active_provider,
             "active_model": active_model,
             "llm_connected": llm_connected,
+            "backup_llm": {
+                "enabled": bool(backup_cfg.get("enabled")),
+                "provider": backup_cfg.get("provider") or "",
+                "model": backup_cfg.get("model") or "",
+            },
+            "safe_mode": security.is_safe_mode(),
+            "history_limit": history_limit,
+            "telegram_configured": bool(app_config.get_telegram_bot_token()),
+            "auth_required": not _is_auth_disabled(),
             "total_messages": len(history),
             "workspace": "/app",
             "version": "v2.1.0"
@@ -333,6 +347,38 @@ async def get_system_status(_auth: str = Depends(require_auth)):
             "llm_connected": False,
             "version": "v2.1.0"
         }
+
+@app.get("/api/config")
+async def get_runtime_config(_auth: str = Depends(require_auth)):
+    """Retorna um resumo seguro (sem segredos) das configurações de runtime e canais."""
+    try:
+        backup_cfg = db.get_backup_llm_config()
+        active_servers = db.list_mcp_servers(only_active=True)
+        return {
+            "llm_provider": db.get_setting("llm_provider", "lm_studio"),
+            "active_model": db.get_setting("active_model", "google/gemma-4-31b-qat"),
+            "backup_llm": {
+                "enabled": bool(backup_cfg.get("enabled")),
+                "provider": backup_cfg.get("provider") or "Nenhum",
+                "model": backup_cfg.get("model") or "Nenhum",
+            },
+            "safe_mode": security.is_safe_mode(),
+            "history_limit": db.get_chat_history_limit(),
+            "active_agent": db.get_active_agent_slug(),
+            "active_mcp_servers": len(active_servers),
+            "auth_required": not _is_auth_disabled(),
+            "channels": {
+                "web": {"active": True, "streaming": "SSE (real-time tokens)"},
+                "telegram": {
+                    "configured": bool(app_config.get_telegram_bot_token()),
+                    "authorized_users": len(app_config.get_telegram_authorized_user_ids()),
+                },
+                "cli": {"active": True, "safe_mode": security.is_safe_mode()},
+            },
+        }
+    except Exception as e:
+        logger.exception("Erro ao obter configurações de runtime")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/tools")
 async def get_available_tools(_auth: str = Depends(require_auth)):

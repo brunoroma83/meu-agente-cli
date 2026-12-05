@@ -18,8 +18,9 @@ services:
       - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:-}
     volumes:
       - agent_data:/root/.config/meu-agente-cli
-      - .:/app
-      - /app/.venv
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+      - ./safe_commands.json:/app/safe_commands.json
     stdin_open: true
     tty: true
     networks:
@@ -44,8 +45,9 @@ services:
       - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:-}
     volumes:
       - agent_data:/root/.config/meu-agente-cli
-      - .:/app
-      - /app/.venv
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+      - ./safe_commands.json:/app/safe_commands.json
     networks:
       - default
       - postgres_network
@@ -74,12 +76,19 @@ services:
       - PYTHONUNBUFFERED=1
     volumes:
       - agent_data:/root/.config/meu-agente-cli
-      - .:/app
-      - /app/.venv
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+      - ./safe_commands.json:/app/safe_commands.json
     networks:
       - default
       - postgres_network
       - web_network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:7860/api/auth/status >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
 networks:

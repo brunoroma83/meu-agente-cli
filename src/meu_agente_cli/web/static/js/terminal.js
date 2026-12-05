@@ -172,12 +172,29 @@ function switchView(viewName) {
   };
   document.getElementById('current-view-title').textContent = titleMap[viewName] || 'Chat';
 
+  // Para o auto-refresh de logs ao sair da aba de logs
+  if (viewName !== 'logs' && state.autoRefreshLogsInterval) {
+    clearInterval(state.autoRefreshLogsInterval);
+    state.autoRefreshLogsInterval = null;
+  }
+
   // Carrega dados sob demanda da view
   if (viewName === 'notes') loadNotes();
   if (viewName === 'mcp') loadMcpServers();
   if (viewName === 'agents') loadAgents();
-  if (viewName === 'cron') loadCronJobs();
-  if (viewName === 'logs') loadLogs();
+  if (viewName === 'cron') {
+    loadCronJobs();
+    loadCronLogs();
+  }
+  if (viewName === 'sessions') loadSessions();
+  if (viewName === 'channels' || viewName === 'config') loadConfigAndChannels();
+  if (viewName === 'logs') {
+    loadLogs();
+    const chk = document.getElementById('auto-refresh-logs');
+    if (chk && chk.checked && !state.autoRefreshLogsInterval) {
+      state.autoRefreshLogsInterval = setInterval(loadLogs, 5000);
+    }
+  }
   if (viewName === 'chat') {
     setTimeout(() => {
       const input = document.getElementById('terminal-input');
@@ -546,13 +563,35 @@ function initActionButtons() {
   const btnRefreshLogs = document.getElementById('btn-refresh-logs');
   if (btnRefreshLogs) btnRefreshLogs.addEventListener('click', loadLogs);
 
+  const btnRefreshSessions = document.getElementById('btn-refresh-sessions');
+  if (btnRefreshSessions) btnRefreshSessions.addEventListener('click', loadSessions);
+
+  const btnRefreshCronLogs = document.getElementById('btn-refresh-cron-logs');
+  if (btnRefreshCronLogs) btnRefreshCronLogs.addEventListener('click', loadCronLogs);
+
+  const btnRefreshConfig = document.getElementById('btn-refresh-config');
+  if (btnRefreshConfig) btnRefreshConfig.addEventListener('click', loadConfigAndChannels);
+
+  const btnOpenActiveChat = document.getElementById('btn-open-active-chat');
+  if (btnOpenActiveChat) btnOpenActiveChat.addEventListener('click', () => switchView('chat'));
+
+  const btnClearSessionView = document.getElementById('btn-clear-session-view');
+  if (btnClearSessionView) {
+    btnClearSessionView.addEventListener('click', () => {
+      clearTerminalScreen();
+      loadSessions();
+    });
+  }
+
   const chkAutoLogs = document.getElementById('auto-refresh-logs');
   if (chkAutoLogs) {
     chkAutoLogs.addEventListener('change', (e) => {
-      if (e.target.checked) {
-        state.autoRefreshLogsInterval = setInterval(loadLogs, 5000);
-      } else {
+      if (state.autoRefreshLogsInterval) {
         clearInterval(state.autoRefreshLogsInterval);
+        state.autoRefreshLogsInterval = null;
+      }
+      if (e.target.checked && state.activeView === 'logs') {
+        state.autoRefreshLogsInterval = setInterval(loadLogs, 5000);
       }
     });
   }
@@ -565,15 +604,32 @@ function initActionButtons() {
 async function loadSystemStatus() {
   try {
     const res = await fetch('/api/status');
+    if (res.status === 401) {
+      showAuthModal();
+      return;
+    }
     const data = await res.json();
 
     const activeModel = data.active_model || 'google/gemma-4-31b-qat';
-    document.getElementById('welcome-model-name').textContent = `${activeModel} · Local Studio`;
+    const providerLabel = (data.llm_provider || 'lm_studio').toUpperCase();
+    document.getElementById('welcome-model-name').textContent = `${activeModel} · ${providerLabel}`;
     document.getElementById('sidebar-model-name').textContent = activeModel;
     document.getElementById('active-session-count').textContent = '1';
 
+    const badge = document.getElementById('gateway-status-badge');
+    if (badge) {
+      if (data.llm_connected) {
+        badge.className = 'status-badge running';
+        badge.innerHTML = '<span class="pulse-dot"></span> Running';
+      } else {
+        badge.className = 'status-badge stopped';
+        badge.innerHTML = '<span class="pulse-dot stopped"></span> LLM Offline';
+      }
+    }
+
     if (data.total_messages !== undefined) {
-      updateStatusTicker(`ready | ${activeModel.split('/')[1] || activeModel} | ${data.total_messages} msgs`);
+      const llmTag = data.llm_connected ? 'online' : 'llm offline';
+      updateStatusTicker(`ready | ${activeModel.split('/')[1] || activeModel} (${llmTag}) | ${data.total_messages} msgs`);
     }
   } catch (err) {
     console.error('Erro ao obter status:', err);
@@ -624,13 +680,18 @@ async function loadSessions() {
         item.innerHTML = `
           <div class="session-title">${escapeHtml(s.name)}</div>
           <div class="session-meta">
-            <span>${s.updated_at}</span>
+            <span>${escapeHtml(s.updated_at)}</span>
             <span>${s.message_count} msgs</span>
           </div>
         `;
         item.addEventListener('click', () => switchView('chat'));
         list.appendChild(item);
       });
+      const overview = document.getElementById('sessions-overview-box');
+      if (overview) {
+        const active = data.sessions[0];
+        overview.innerHTML = `<strong>${escapeHtml(active.name)}</strong> — ${active.message_count} mensagens armazenadas no histórico recente.`;
+      }
     }
   } catch (err) {
     console.error('Erro ao listar sessões:', err);
@@ -1137,9 +1198,78 @@ async function loadLogs() {
   try {
     const res = await fetch('/api/logs?lines=100');
     const data = await res.json();
-    box.textContent = data.logs.join('\n');
+    box.textContent = (data.logs || []).join('\n');
     box.scrollTop = box.scrollHeight;
   } catch (err) {
     box.textContent = `Erro ao carregar logs: ${err.message}`;
+  }
+}
+
+async function loadCronLogs() {
+  const tbody = document.getElementById('tbody-cron-logs');
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="5" class="text-center">Carregando histórico de execuções...</td></tr>';
+  try {
+    const res = await fetch('/api/cron/logs?limit=25');
+    const data = await res.json();
+    if (!data.logs || data.logs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center" style="color: var(--text-muted);">Nenhuma execução registrada ainda.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = '';
+    data.logs.forEach(l => {
+      const tr = document.createElement('tr');
+      const badge = l.status === 'success'
+        ? '<span class="status-badge running">OK</span>'
+        : '<span class="status-badge stopped">ERRO</span>';
+      const preview = (l.output || '').slice(0, 140) + ((l.output || '').length > 140 ? '...' : '');
+      tr.innerHTML = `
+        <td>#${l.id}</td>
+        <td><strong>${escapeHtml(l.job_name)}</strong></td>
+        <td>${badge}</td>
+        <td>${escapeHtml(l.executed_at)}</td>
+        <td style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(l.output || '')}">${escapeHtml(preview)}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" style="color: var(--red);">Erro ao carregar logs: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+async function loadConfigAndChannels() {
+  const configBox = document.getElementById('config-summary-box');
+  const channelsGrid = document.getElementById('channels-status-grid');
+  try {
+    const res = await fetch('/api/config');
+    if (res.status === 401) {
+      showAuthModal();
+      return;
+    }
+    const cfg = await res.json();
+    if (configBox) {
+      configBox.textContent = JSON.stringify(cfg, null, 2);
+    }
+    if (channelsGrid && cfg.channels) {
+      const tg = cfg.channels.telegram || {};
+      const cli = cfg.channels.cli || {};
+      const web = cfg.channels.web || {};
+      channelsGrid.innerHTML = `
+        <div class="skill-card">
+          <div class="skill-name">🌐 Terminal Web (FastAPI)</div>
+          <div class="skill-desc">Status: Ativo · Streaming: ${escapeHtml(web.streaming || 'SSE')} · Auth: ${cfg.auth_required ? 'Obrigatória' : 'Desabilitada'}</div>
+        </div>
+        <div class="skill-card">
+          <div class="skill-name">✈️ Telegram Bot</div>
+          <div class="skill-desc">Token: ${tg.configured ? 'Configurado' : 'Não configurado'} · Usuários autorizados: ${Number(tg.authorized_users || 0)}</div>
+        </div>
+        <div class="skill-card">
+          <div class="skill-name">💻 Console CLI (Rich)</div>
+          <div class="skill-desc">Modo Seguro: ${cli.safe_mode ? 'ATIVADO (Whitelist RSA)' : 'NÃO-SEGURO'} · Agente ativo: ${escapeHtml(cfg.active_agent || 'geral')}</div>
+        </div>
+      `;
+    }
+  } catch (err) {
+    if (configBox) configBox.textContent = `Erro ao carregar configurações: ${err.message}`;
   }
 }

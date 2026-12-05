@@ -19,10 +19,34 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.events"
 ]
 
-# Caminho persistente no volume Docker agent_data
-GOOGLE_DATA_DIR = Path("/root/.config/meu-agente-cli/google")
+from meu_agente_cli.config import CONFIG_DIR
+
+def resolve_google_data_dir() -> Path:
+    """Resolve o diretório persistente de tokens OAuth (compatível com Docker, WSL e Windows)."""
+    env_dir = os.environ.get("GOOGLE_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (CONFIG_DIR / "google").resolve()
+
+def resolve_credentials_file() -> Path:
+    """Resolve o caminho do credentials.json via env var, raiz do projeto ou /app."""
+    env_path = os.environ.get("GOOGLE_CREDENTIALS_FILE", "").strip()
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    project_cred = (Path(__file__).resolve().parent.parent.parent / "credentials.json")
+    if project_cred.exists():
+        return project_cred
+    cwd_cred = Path.cwd() / "credentials.json"
+    if cwd_cred.exists():
+        return cwd_cred
+    docker_cred = Path("/app/credentials.json")
+    if docker_cred.exists():
+        return docker_cred
+    return project_cred
+
+GOOGLE_DATA_DIR = resolve_google_data_dir()
 TOKEN_FILE = GOOGLE_DATA_DIR / "token.json"
-CREDENTIALS_FILE = Path("/app/credentials.json")
+CREDENTIALS_FILE = resolve_credentials_file()
 
 def get_google_credentials() -> Optional[Credentials]:
     """

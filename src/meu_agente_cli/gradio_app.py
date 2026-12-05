@@ -7,8 +7,6 @@ servidores MCP (integrações como finanças e CRM), agentes especialistas e cro
 import os
 import sys
 import logging
-import gradio as gr
-import pandas as pd
 from datetime import datetime
 
 from meu_agente_cli import db, agent, llm, mcp_client, tools
@@ -49,6 +47,7 @@ def clear_chat():
 
 def load_notes_df(query=""):
     """Carrega as notas salvas no PostgreSQL."""
+    import pandas as pd
     try:
         if query and query.strip():
             notes = db.search_user_notes(query.strip())
@@ -92,6 +91,7 @@ def delete_note_by_id(note_id):
 
 def load_mcp_servers_df():
     """Carrega lista de servidores MCP configurados."""
+    import pandas as pd
     try:
         servers = db.list_mcp_servers()
         data = []
@@ -134,6 +134,7 @@ def list_mcp_tools_view(server_name):
 
 def load_agents_df():
     """Carrega agentes cadastrados no Agent Hub."""
+    import pandas as pd
     try:
         agents = db.list_agents()
         active_slug = db.get_active_agent_slug()
@@ -166,6 +167,7 @@ def switch_active_agent(slug):
 
 def load_cron_jobs_df():
     """Carrega as tarefas agendadas."""
+    import pandas as pd
     try:
         jobs = db.get_active_cron_jobs()
         data = []
@@ -188,6 +190,7 @@ def load_cron_jobs_df():
 # =====================================================================
 
 def build_app():
+    import gradio as gr
     # Inicializa o banco de dados antes de renderizar
     db.init_database()
     
