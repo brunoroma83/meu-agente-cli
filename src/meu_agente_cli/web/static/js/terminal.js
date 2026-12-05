@@ -49,6 +49,14 @@ function showAuthModal(errorText = '') {
   }
 }
 
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, { credentials: 'same-origin', ...options });
+  if (res.status === 401) {
+    showAuthModal('Sessão não autenticada ou expirada. Informe o WEB_AUTH_TOKEN ou sua Senha de Segurança.');
+  }
+  return res;
+}
+
 function hideAuthModal() {
   const modal = document.getElementById('auth-modal');
   if (modal) modal.style.display = 'none';
@@ -326,7 +334,7 @@ async function submitTerminalPrompt() {
 
   try {
     // Inicia chamada SSE ou POST
-    const response = await fetch('/api/chat/stream', {
+    const response = await apiFetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: text })

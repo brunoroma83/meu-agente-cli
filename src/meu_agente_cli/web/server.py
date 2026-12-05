@@ -207,6 +207,14 @@ TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+@app.middleware("http")
+async def add_no_cache_headers(request: Request, call_next):
+    """Evita cache agressivo do navegador para HTML e assets estáticos do Terminal Web."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
 # =====================================================================
 # MODELOS DE DADOS (PYDANTIC)
 # =====================================================================
