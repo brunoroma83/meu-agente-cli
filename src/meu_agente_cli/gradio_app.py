@@ -302,8 +302,13 @@ def build_app():
     return app
 
 if __name__ == "__main__":
-    app = build_app()
-    server_port = int(os.environ.get("GRADIO_SERVER_PORT", 7860))
-    server_name = os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0")
-    print(f"🚀 Iniciando Dashboard do Meu Agente CLI em http://{server_name}:{server_port}...")
-    app.launch(server_name=server_name, server_port=server_port)
+    if os.environ.get("USE_LEGACY_GRADIO"):
+        app = build_app()
+        server_port = int(os.environ.get("GRADIO_SERVER_PORT", 7860))
+        server_name = os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0")
+        print(f"🚀 Iniciando Dashboard Gradio Legado em http://{server_name}:{server_port}...")
+        app.launch(server_name=server_name, server_port=server_port)
+    else:
+        from meu_agente_cli.web.server import run_server
+        run_server()
+

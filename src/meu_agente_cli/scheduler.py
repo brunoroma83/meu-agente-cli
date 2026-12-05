@@ -80,11 +80,16 @@ async def check_and_run_jobs():
             # Atualiza o status do cron antes de iniciar (para evitar dupla execução)
             last_run = now
             try:
-                iter = croniter(cron_expr, last_run)
-                new_next_run = iter.get_next(datetime)
-            except Exception:
-                # Fallback em caso de erro na expressão cron
-                new_next_run = now
+                iter_cron = croniter(cron_expr, last_run)
+                new_next_run = iter_cron.get_next(datetime)
+            except Exception as cron_err:
+                # Evita loop infinito a cada 10s marcando o job com erro
+                logging.error(
+                    "Cron: Expressão cron inválida '%s' no job #%s ('%s'): %s. Marcando job como 'error'.",
+                    cron_expr, job_id, name, cron_err
+                )
+                db.update_cron_job_status(job_id, "error")
+                continue
                 
             db.update_cron_job_runs(job_id, last_run, new_next_run)
             

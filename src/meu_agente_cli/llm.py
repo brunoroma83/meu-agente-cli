@@ -1,3 +1,4 @@
+import os
 import httpx
 import json
 import re
@@ -150,7 +151,7 @@ def _resolve_provider_target(provider: str, api_key: str, base_url: str):
         url = "https://api.openai.com/v1"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "gemini":
-        url = "https://generativelanguage.googleapis.com/v1beta/openai/v1"
+        url = "https://generativelanguage.googleapis.com/v1beta/openai"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "deepseek":
         url = "https://api.deepseek.com/v1"
@@ -215,9 +216,9 @@ def test_provider_connection(target: str = "primary") -> bool:
         headers["Authorization"] = f"Bearer {api_key}"
         payload = {"model": active_model or "gpt-4o-mini", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
     elif llm_provider == "gemini":
-        url = "https://generativelanguage.googleapis.com/v1beta/openai/v1/chat/completions"
+        url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model or "gemini-1.5-flash", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+        payload = {"model": active_model or "gemini-2.5-flash", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
     elif llm_provider == "deepseek":
         url = "https://api.deepseek.com/v1/chat/completions"
         headers["Authorization"] = f"Bearer {api_key}"
@@ -558,65 +559,159 @@ def extract_json_object(text: str) -> Optional[str]:
                     
     return None
 
+def _parse_args_lenient(raw_args: str) -> Dict[str, Any]:
+    """Interpreta argumentos de ferramentas de forma tolerante a JSON relaxado, Python dict ou pares chave: valor."""
+    raw_args = raw_args.strip()
+    if not raw_args or raw_args in ("{}", "()"):
+        return {}
+        
+    try:
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    # 1. Converte chaves sem aspas para aspas: {chave: "valor", outro: 123} -> {"chave": "valor", "outro": 123}
+    try:
+        quoted = re.sub(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_\-]*)\s*:', r'\1"\2":', raw_args)
+        parsed = json.loads(quoted)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    # 2. Tenta com ast.literal_eval (Python dict literal)
+    try:
+        import ast
+        res = ast.literal_eval(raw_args)
+        if isinstance(res, dict):
+            return res
+    except Exception:
+        pass
+
+    # 3. Fallback: regex de pares chave: valor
+    pairs = re.findall(r"""([a-zA-Z0-9_\-]+)\s*:\s*(?:"([^"]*)"|'([^']*)'|([^\s,}]+))""", raw_args)
+    res = {}
+    for k, v1, v2, v3 in pairs:
+        val = v1 if v1 != "" else (v2 if v2 != "" else v3)
+        if val is not None:
+            if val.lower() == "true":
+                res[k] = True
+            elif val.lower() == "false":
+                res[k] = False
+            elif val.isdigit():
+                res[k] = int(val)
+            else:
+                res[k] = val
+    return res
+
 def parse_tool_call(response_text: str) -> Optional[Dict[str, Any]]:
     """
-    Analisa se a resposta do LLM contém uma chamada de ferramenta no formato JSON.
-    Aceita JSON puro ou encapsulado em blocos de código markdown.
-    Garante resiliência mesmo se a LLM gerou JSON com aspas não escapadas ou novas linhas cruas.
+    Analisa se a resposta do LLM contém uma chamada de ferramenta.
+    Suporta múltiplos formatos de modelos:
+    1. Formato nativo Gemma / Qwen:
+       <tool_call>call:nome_da_tool{arg: "val"}<tool_call>
+       call:nome_da_tool{arg: "val"}
+    2. Formato Hermes / ChatML com JSON interno:
+       <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+    3. Formato Function Call:
+       <function=nome_da_tool>{...}</function>
+    4. Formato JSON puro ou em markdown:
+       {"tool": "nome_da_tool", "args": {...}}
+       {"name": "nome_da_tool", "arguments": {...}}
     """
     text = response_text.strip()
     if not text:
         return None
-        
-    # 1. Tenta extrair usando o extrator robusto de chaves casadas
+
+    # 1. Formato Gemma / Qwen / ChatML:
+    # <|tool_call>call:tool_name{args}<tool_call|> ou call:tool_name{args}
+    call_match = re.search(r'(?:<\|?tool_call\|?>\s*)?call:([^{]+?)\s*(\{)', text, re.DOTALL)
+    if call_match:
+        tool_name = call_match.group(1).strip()
+        start_brace = call_match.start(2)
+        raw_args = extract_json_object(text[start_brace:])
+        if raw_args is not None:
+            args = _parse_args_lenient(raw_args)
+            return {"tool": tool_name, "args": args}
+
+    # 2. Formato com tag <tool_call> ou <|tool_call> contendo JSON interno (Hermes / ChatML)
+    hermes_match = re.search(r'<\|?tool_call\|?>\s*(\{)', text, re.DOTALL)
+    if hermes_match:
+        start_brace = hermes_match.start(1)
+        raw_args = extract_json_object(text[start_brace:])
+        if raw_args is not None:
+            args = _parse_args_lenient(raw_args)
+            t_name = args.get("tool") or args.get("name")
+            if t_name:
+                t_args = args.get("args") or args.get("arguments") or args.get("parameters") or {}
+                return {"tool": t_name, "args": t_args}
+
+    # 3. Formato Function Call: <function=tool_name>{args}</function>
+    func_match = re.search(r'<function=([^>]+)>\s*(\{)', text, re.DOTALL)
+    if func_match:
+        tool_name = func_match.group(1).strip()
+        start_brace = func_match.start(2)
+        raw_args = extract_json_object(text[start_brace:])
+        if raw_args is not None:
+            args = _parse_args_lenient(raw_args)
+            return {"tool": tool_name, "args": args}
+
+    # 4. Tenta extrair usando o extrator robusto de chaves casadas para JSON puro
     raw_json = extract_json_object(text)
     if raw_json:
         try:
             parsed = json.loads(raw_json)
-            if isinstance(parsed, dict) and "tool" in parsed:
-                return parsed
+            if isinstance(parsed, dict):
+                if "tool" in parsed:
+                    return parsed
+                if "name" in parsed and ("args" in parsed or "arguments" in parsed or "parameters" in parsed):
+                    return {
+                        "tool": parsed["name"],
+                        "args": parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
+                    }
         except Exception:
             pass
-            
-    # 2. Fallback: tenta encontrar bloco de código markdown por regex
+
+    # 5. Fallback markdown ou JSON regex
     match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     if not match:
-        # Procura a primeira ocorrência de { e a última de }
         match = re.search(r"(\{.*\})", text, re.DOTALL)
         
     if match:
         raw_json = match.group(1).strip()
         try:
             parsed = json.loads(raw_json)
-            if isinstance(parsed, dict) and "tool" in parsed:
-                return parsed
+            if isinstance(parsed, dict):
+                if "tool" in parsed:
+                    return parsed
+                if "name" in parsed and ("args" in parsed or "arguments" in parsed or "parameters" in parsed):
+                    return {
+                        "tool": parsed["name"],
+                        "args": parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
+                    }
         except Exception:
-            # Fallback robusto se a LLM gerou JSON com aspas internas não escapadas ou quebras de linha cruas (ex: execute_cli_command)
+            # Fallback robusto se a LLM gerou JSON com aspas internas não escapadas ou quebras de linha cruas
             try:
-                # Tenta extrair a ferramenta e seus argumentos usando regexes mais flexíveis
                 tool_match = re.search(r'"tool"\s*:\s*"([^"]+)"', raw_json)
+                if not tool_match:
+                    tool_match = re.search(r'"name"\s*:\s*"([^"]+)"', raw_json)
                 if tool_match:
                     tool_name = tool_match.group(1)
                     args = {}
                     
-                    # Para a ferramenta execute_cli_command, extraímos o command de forma especial
                     if tool_name == "execute_cli_command":
                         cmd_match = re.search(r'"command"\s*:\s*"(.*)"', raw_json, re.DOTALL)
                         if cmd_match:
                             cmd_val = cmd_match.group(1).strip()
-                            
-                            # Remove chaves de fechamento finais se capturadas no modo ganancioso
                             for suffix in ['"} }', '"} \n}', '"}', '}']:
                                 if cmd_val.endswith(suffix):
                                     cmd_val = cmd_val[:-len(suffix)].strip()
                                     break
-                                
-                            # Trata se a última aspa sobrou no final
                             if cmd_val.endswith('"') and not cmd_val.endswith('\\"'):
                                 cmd_val = cmd_val[:-1]
-                            
-                            # Normaliza quebras de linha e aspas
-                            cmd_val = cmd_val.replace('\\n', '\n').replace('\\"', '"')
+                            cmd_val = cmd_val.replace(r'\n', '\n').replace(r'\"', '"')
                             args["command"] = cmd_val
                     elif tool_name == "tts_tool":
                         text_match = re.search(r'"text"\s*:\s*"(.*)"', raw_json, re.DOTALL)
@@ -628,7 +723,7 @@ def parse_tool_call(response_text: str) -> Optional[Dict[str, Any]]:
                                     break
                             if text_val.endswith('"') and not text_val.endswith('\\"'):
                                 text_val = text_val[:-1]
-                            text_val = text_val.replace('\\n', '\n').replace('\\"', '"')
+                            text_val = text_val.replace(r'\n', '\n').replace(r'\"', '"')
                             args["text"] = text_val
                         voice_match = re.search(r'"voice"\s*:\s*"([^"]+)"', raw_json)
                         if voice_match:
@@ -637,7 +732,6 @@ def parse_tool_call(response_text: str) -> Optional[Dict[str, Any]]:
                         if title_match:
                             args["title"] = title_match.group(1)
                             
-                    # Retorna se conseguiu achar a ferramenta e mapear
                     return {"tool": tool_name, "args": args}
             except Exception:
                 pass

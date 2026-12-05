@@ -9,7 +9,7 @@ from decimal import Decimal
 from datetime import datetime, date
 from typing import List, Tuple, Dict, Any, Optional
 import psycopg
-from psycopg import Connection
+from psycopg import Connection, sql
 from croniter import croniter
 from meu_agente_cli.config import load_bootstrap_config, clean_string
 
@@ -131,66 +131,65 @@ def init_database() -> bool:
         return False
 
     cfg = load_bootstrap_config()
-    connected = False
     conn = None
 
-    while not connected:
-        try:
-            conn = get_connection(dbname="postgres")
-            connected = True
-        except psycopg.Error as e:
-            err_msg = str(e)
-            # Se for erro de senha / autenticação, solicita credenciais interativamente
-            if "password" in err_msg or "authentication" in err_msg or "fe_sendauth" in err_msg:
-                if os.environ.get("DB_HOST") or os.path.exists("/.dockerenv"):
-                    logging.error("Erro de autenticação com o banco de dados configurado via ambiente: %s", e)
-                    print(f"[ERROR] Erro de autenticação com o banco de dados configurado via ambiente: {e}", file=sys.stderr)
-                    return False
-
-                print(f"\n[POSTGRES] Erro de autenticação: {err_msg.strip()}")
-                print("Por favor, forneça as credenciais de acesso TCP/IP para o PostgreSQL no WSL.")
-                
-                db_user = input(f"Usuário PostgreSQL [{cfg.get('db_user', 'postgres')}]: ").strip() or cfg.get('db_user', 'postgres')
-                db_pass = getpass.getpass("Senha PostgreSQL: ")
-                db_host = input(f"Host [{cfg.get('db_host', '127.0.0.1')}]: ").strip() or cfg.get('db_host', '127.0.0.1')
-                db_port_str = input(f"Porta [{cfg.get('db_port', 5432)}]: ").strip()
-                db_port = int(db_port_str) if db_port_str.isdigit() else cfg.get('db_port', 5432)
-                
-                # Salva no arquivo de bootstrap config.json
-                cfg["db_user"] = db_user
-                cfg["db_password"] = db_pass
-                cfg["db_host"] = db_host
-                cfg["db_port"] = db_port
-                
-                from meu_agente_cli.config import save_bootstrap_config
-                save_bootstrap_config(cfg)
-            else:
-                # Outro erro de conexão
-                logging.error("Erro ao conectar ao banco de dados: %s", e)
-                print(f"[ERROR] Erro ao conectar ao banco de dados: {e}", file=sys.stderr)
+    # Tenta conectar diretamente ao banco DB_NAME (ideal para bancos compartilhados pré-provisionados)
+    try:
+        conn = get_connection(dbname=DB_NAME)
+    except psycopg.Error as e:
+        err_msg = str(e)
+        if "does not exist" in err_msg:
+            # O banco ainda não existe, tenta conectar ao banco padrão 'postgres' para criá-lo
+            try:
+                with get_connection(dbname="postgres") as admin_conn:
+                    admin_conn.autocommit = True
+                    with admin_conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (DB_NAME,))
+                        if not cur.fetchone():
+                            print(f"[INFO] Criando banco de dados '{DB_NAME}'...")
+                            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(DB_NAME)))
+                conn = get_connection(dbname=DB_NAME)
+            except Exception as create_err:
+                logging.exception("Erro ao criar banco de dados inicial")
+                print(f"[ERROR] Erro ao criar banco de dados inicial: {create_err}", file=sys.stderr)
+                return False
+        elif "password" in err_msg or "authentication" in err_msg or "fe_sendauth" in err_msg:
+            if os.environ.get("DB_HOST") or os.path.exists("/.dockerenv"):
+                logging.error("Erro de autenticação com o banco de dados configurado via ambiente: %s", e)
+                print(f"[ERROR] Erro de autenticação com o banco de dados configurado via ambiente: {e}", file=sys.stderr)
                 return False
 
-    # Conecta primeiro ao banco default 'postgres' para verificar/criar o banco 'meu_agente_cli'
-    try:
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            # Verifica se o banco existe
-            cur.execute(f"SELECT 1 FROM pg_database WHERE datname = '{DB_NAME}'")
-            exists = cur.fetchone()
-            if not exists:
-                print(f"[INFO] Criando banco de dados '{DB_NAME}'...")
-                cur.execute(f"CREATE DATABASE {DB_NAME}")
-        conn.close()
-    except Exception as e:
-        logging.exception("Erro ao conectar ou criar banco de dados inicial")
-        print(f"[ERROR] Erro ao conectar ou criar banco de dados inicial: {e}", file=sys.stderr)
-        if conn:
-            conn.close()
-        return False
+            print(f"\n[POSTGRES] Erro de autenticação: {err_msg.strip()}")
+            print("Por favor, forneça as credenciais de acesso TCP/IP para o PostgreSQL.")
+            
+            db_user = input(f"Usuário PostgreSQL [{cfg.get('db_user', 'postgres')}]: ").strip() or cfg.get('db_user', 'postgres')
+            db_pass = getpass.getpass("Senha PostgreSQL: ")
+            db_host = input(f"Host [{cfg.get('db_host', '127.0.0.1')}]: ").strip() or cfg.get('db_host', '127.0.0.1')
+            db_port_str = input(f"Porta [{cfg.get('db_port', 5432)}]: ").strip()
+            db_port = int(db_port_str) if db_port_str.isdigit() else cfg.get('db_port', 5432)
+            
+            cfg["db_user"] = db_user
+            cfg["db_password"] = db_pass
+            cfg["db_host"] = db_host
+            cfg["db_port"] = db_port
+            
+            from meu_agente_cli.config import save_bootstrap_config
+            save_bootstrap_config(cfg)
+            try:
+                conn = get_connection(dbname=DB_NAME)
+            except Exception as retry_err:
+                logging.error("Erro ao conectar após fornecer credenciais: %s", retry_err)
+                print(f"[ERROR] Erro ao conectar após fornecer credenciais: {retry_err}", file=sys.stderr)
+                return False
+        else:
+            logging.error("Erro ao conectar ao banco de dados: %s", e)
+            print(f"[ERROR] Erro ao conectar ao banco de dados: {e}", file=sys.stderr)
+            return False
 
-    # Conecta ao banco 'meu_agente_cli' e cria as tabelas
+    # Conecta ao banco configurado e cria as tabelas
     try:
-        conn = get_connection()
+        if conn is None or conn.closed:
+            conn = get_connection()
         with conn.cursor() as cur:
             # 1. Tabela settings
             cur.execute("""
@@ -327,6 +326,9 @@ def init_database() -> bool:
         logging.exception("Erro ao inicializar tabelas do banco de dados")
         print(f"[ERROR] Erro ao inicializar tabelas do banco de dados: {e}", file=sys.stderr)
         return False
+    finally:
+        if conn is not None and not conn.closed:
+            conn.close()
 
 # =====================================================================
 # OPERAÇÕES CRUD E DE APOIO
@@ -614,36 +616,57 @@ def update_cron_job_runs(job_id: int, last_run: datetime, next_run: datetime) ->
         print(f"[ERROR] Erro ao atualizar cronjob: {e}", file=sys.stderr)
         return False
 
-def update_cron_job(job_id: int, name: Optional[str], cron_expression: Optional[str], task_prompt: Optional[str]) -> bool:
-    """Atualiza um cronjob."""
+def update_cron_job_status(job_id: int, status: str) -> bool:
+    """Atualiza o status de um cronjob (ex: 'active', 'paused', 'error')."""
     try:
-        conn = get_connection()
-        # pega as informações do cronjob a ser atualizado
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE cron_jobs SET status = %s WHERE id = %s",
+                    (status, job_id)
+                )
+            conn.commit()
+        return True
+    except Exception as e:
+        logging.error("Erro ao atualizar status do cronjob #%s: %s", job_id, e)
+        return False
+
+def update_cron_job(job_id: int, name: Optional[str], cron_expression: Optional[str], task_prompt: Optional[str]) -> bool:
+    """Atualiza um cronjob e recalcula next_run quando a expressão cron é alterada."""
+    try:
         active_jobs = get_active_cron_jobs()
         job = None
-        job_id_found = False
-        for job in active_jobs:
-            if job["id"] == job_id:
-                job_id_found = True
-                if name:
-                    job["name"] = name
-                if cron_expression:
-                    job["cron_expression"] = cron_expression
-                if task_prompt:
-                    job["task_prompt"] = task_prompt
+        for item in active_jobs:
+            if item["id"] == job_id:
+                job = item.copy()
                 break
-        if not job_id_found:
+
+        if not job:
             logging.error(f"Erro: Job ID {job_id} não encontrado.")
             print(f"Erro: Job ID {job_id} não encontrado.", file=sys.stderr)
             return False
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE cron_jobs SET name = %s, cron_expression = %s, task_prompt = %s WHERE id = %s",
-                (job["name"], job["cron_expression"], job["task_prompt"], job_id)
-            )
-        conn.commit()
-        conn.close()
-        # salvar no log a alteração do cronjob
+
+        if name:
+            job["name"] = clean_string(name)
+        if task_prompt:
+            job["task_prompt"] = clean_string(task_prompt)
+
+        new_next_run = job["next_run"]
+        if cron_expression:
+            cron_expr_clean = cron_expression.strip()
+            # Valida a expressão cron e recalcula o próximo disparo
+            new_next_run = croniter(cron_expr_clean, datetime.now()).get_next(datetime)
+            job["cron_expression"] = cron_expr_clean
+            job["next_run"] = new_next_run
+
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE cron_jobs SET name = %s, cron_expression = %s, next_run = %s, task_prompt = %s WHERE id = %s",
+                    (job["name"], job["cron_expression"], new_next_run, job["task_prompt"], job_id)
+                )
+            conn.commit()
+
         logging.info(f"Cronjob #{job_id} atualizado: {job}")
         print(f"Cronjob #{job_id} atualizado: {job}")
         return True

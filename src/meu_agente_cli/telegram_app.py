@@ -65,28 +65,23 @@ def format_help_telegram() -> str:
         "🛡️ *Meu Agente CLI - Comandos Disponíveis:*\n\n"
         "• `/help` - Mostra esta lista de ajuda.\n"
         "• `/agent` - Gerencia e alterna agentes especialistas (ex: `/agent estudo`, `/agent geral`).\n"
+        "• `/mcp` - Lista servidores MCP conectados (ex: CRM, Finanças).\n"
         "• `/status` - Mostra conexões e estado atual de segurança.\n"
         "• `/clear` - Limpa o histórico de conversa com o agente.\n"
         "• `/history <limite>` - Exibe ou altera o tamanho do histórico.\n"
         "• `/models` - Lista e altera os modelos de LLM (locais ou externos).\n"
-        "• `/safe` / `/unsafe` - Ativa ou desativa o Modo Seguro.\n"
+        "• `/safe` - Ativa o Modo Seguro.\n"
         "• `/notes` - Lista todas as anotações salvas.\n"
-        "• `/finance` - Resumo financeiro do mês atual.\n"
-        "  └─ _Filtros:_ `/finance next`, `/finance all`, `/finance deleted`, `/finance mes=MM-YYYY`, `/finance q=busca`.\n"
-        "• `/finance card list` - Lista cartões de crédito cadastrados.\n"
-        "• `/finance card add <nome> <fechamento> <vencimento>` - Cadastra cartão.\n"
-        "• `/finance card buy <cartao> <categoria> <valor> <parcelas> <descricao> [data]` - Lança despesa no cartão.\n"
         "• `/cron` - Lista tarefas agendadas em segundo plano.\n"
         "• `/reunioes` - Lista reuniões e transcrições de áudio salvas.\n"
         "  └─ _Visualizar:_ `/reunioes <id>` para ver os detalhes completos.\n"
         "• `/transcrever` - Lista arquivos de áudio em `uploads/` para transcrição.\n"
         "  └─ _Transcrever:_ `/transcrever <nome_do_arquivo>` para iniciar.\n"
-        "• `/backup` - Cria uma cópia de segurança criptografada do banco.\n"
-        "• `/restore` - Restaura um backup criptografado.\n\n"
+        "• `/backup <senha>` - Cria uma cópia de segurança criptografada do banco.\n\n"
         "💡 *Recursos Inteligentes do Bot:*\n"
-        "• 🎙️ *Áudios de Voz:* Fale despesas ou receitas (ex: _'gastei 50 reais no almoço'_) para registro automático.\n"
-        "• 📸 *Fotos de Comprovantes:* Envie fotos de comprovantes PIX, cupons fiscais ou notas para leitura e registro.\n"
-        "• 🔔 *Alerta Diário:* Notificação automática de contas a vencer todos os dias às 11:00 AM.\n"
+        "• 🎙️ *Áudios de Voz:* Envie áudios para transcrição automática e processamento pelo agente.\n"
+        "• 📸 *Fotos e Comprovantes:* Envie imagens para leitura multimodal e registro via ferramentas MCP.\n"
+        "• 📄 *Documentos:* Envie PDF, DOCX, XLSX, CSV ou TXT para análise inteligente.\n"
     )
 
 def format_notes_telegram() -> str:
@@ -231,7 +226,26 @@ def handle_incoming_message(message):
                 handle_agent_command_telegram(message, parts)
                 return
 
-            
+            # Bloqueia comandos interativos de console (getpass/Prompt.ask) para não travar a thread do bot
+            interactive_blocked = (
+                cmd in ("/unsafe", "/restore", "/web", "/dashboard", "/broma", "/hermes")
+                or (cmd == "/backup" and len(parts) < 2)
+                or (cmd == "/cron" and len(parts) > 1 and parts[1].lower() in ("add", "delete"))
+                or (cmd == "/mcp" and len(parts) > 1 and parts[1].lower() in ("delete", "del", "remove"))
+                or (cmd == "/mcp" and len(parts) > 1 and parts[1].lower() in ("add", "save", "set") and len(parts) < 4)
+            )
+            if interactive_blocked:
+                bot.reply_to(
+                    message,
+                    "⚠️ Este comando requer confirmação interativa no terminal local ou parâmetros completos.\n"
+                    "Exemplos remotos suportados:\n"
+                    "• `/backup <senha>`\n"
+                    "• `/mcp add <nome> <url> [api_key]`\n"
+                    "• Ou peça em linguagem natural ao agente (ex: _agende uma tarefa cron..._).",
+                    parse_mode="Markdown"
+                )
+                return
+
             # Caso contrário, cai no fallback de capturar o console Rich do terminal
             from meu_agente_cli.main import console
             
@@ -947,50 +961,33 @@ def handle_audio_upload(message):
             "audio_path": wav_filepath
         }
         
-        # 1. Verifica se há intenção de lançamento financeiro na transcrição de áudio
-        fin_data = parse_financial_intent(transcription)
-        if fin_data:
-            pending_finance_entries[message.chat.id] = fin_data
-            markup = InlineKeyboardMarkup()
-            btn_confirm = InlineKeyboardButton("✅ Confirmar Lançamento", callback_data="finance_confirm:confirm")
-            btn_meeting = InlineKeyboardButton("📝 Tratar como Reunião", callback_data="audio_action:meeting_menu")
-            btn_cancel = InlineKeyboardButton("❌ Cancelar", callback_data="finance_confirm:cancel")
-            markup.row(btn_confirm)
-            markup.row(btn_meeting, btn_cancel)
-            
-            card_text = format_finance_card_preview(fin_data, doc_type="Voz", original_text=transcription)
-            bot.reply_to(message, card_text, reply_markup=markup, parse_mode="Markdown")
-            return
-
-        # 2. Se não for financeiro, monta teclado inline padrão com opção adicional de lançamento
-        markup = InlineKeyboardMarkup()
-        btn_simple = InlineKeyboardButton("📝 Resumo Simples", callback_data="audio_action:simple")
-        btn_detailed = InlineKeyboardButton("📌 Pontos & Plano de Ação", callback_data="audio_action:detailed")
-        btn_custom = InlineKeyboardButton("✍️ Outra Instrução...", callback_data="audio_action:custom")
-        
-        markup.row(btn_simple, btn_detailed)
-        markup.row(btn_custom)
-        
-        # Envia resposta
-        transcription_escaped = escape_markdown(transcription)
-        msg_text = (
-            f"🎙️ *Áudio Transcrito com Sucesso:*\n\n"
-            f"_\"{transcription_escaped}\"_\n\n"
-            f"Escolha o que deseja fazer com esta transcrição:"
-        )
+        # Envia transcrição como confirmação visual inicial
+        escaped_t = escape_markdown(transcription)
         try:
-            bot.reply_to(message, msg_text, reply_markup=markup, parse_mode="Markdown")
-        except Exception as e:
-            print(f"[Warning] Falha ao renderizar Markdown em handle_audio_upload response: {e}")
-            try:
-                msg_text_plain = (
-                    f"🎙️ Áudio Transcrito com Sucesso:\n\n"
-                    f"\"{transcription}\"\n\n"
-                    f"Escolha o que deseja fazer com esta transcrição:"
-                )
-                bot.reply_to(message, msg_text_plain, reply_markup=markup)
-            except Exception as e_fallback:
-                print(f"[ERROR] Falha crítica ao enviar resposta de transcrição de voz: {e_fallback}")
+            bot.reply_to(
+                message,
+                f"🎙️ *\"{escaped_t}\"*\n\n⏳ Processando...",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            bot.reply_to(
+                message,
+                f"🎙️ \"{transcription}\"\n\n⏳ Processando..."
+            )
+            
+        # Executa diretamente com o agente completo (com todas as ferramentas MCP ativas!)
+        bot.send_chat_action(message.chat.id, 'typing')
+        telegram_prompt = f"{transcription}{TELEGRAM_INSTRUCTION}"
+        response = agent.process_agent_turn_silent(telegram_prompt, use_sys_prompt=True, use_history=True)
+        
+        # Salva o registro de transcrição no banco
+        db.save_audio_transcription(message.chat.id, wav_filepath, transcription, "Comando de Voz", response)
+        
+        # Entrega a resposta final formatada ao usuário
+        reply_formatted(message, response)
+        
+        # Envia áudio se houver sido gerado pela tts_tool
+        check_and_send_generated_audio(message, response)
         
     except Exception as e:
         print(f"[ERROR] Falha geral no recebimento e transcrição de áudio: {e}")
@@ -1016,12 +1013,10 @@ def handle_audio_action(call):
         bot.send_message(chat_id, "📝 Gerando resumo simples...")
         bot.send_chat_action(chat_id, 'typing')
         try:
-            prompt = f"Faça um resumo simples e direto da seguinte transcrição de áudio:\\n\\n{transcription}{TELEGRAM_INSTRUCTION}"
-            response = agent.process_agent_turn_silent(prompt)
-            
+            prompt = f"Faça um resumo simples e direto da seguinte transcrição de áudio:\n\n{transcription}{TELEGRAM_INSTRUCTION}"
+            response = agent.process_agent_turn_silent(prompt, use_sys_prompt=True, use_history=True)
             db.save_audio_transcription(chat_id, audio_path, transcription, "Resumo Simples", response)
-            
-            bot.send_message(chat_id, response, parse_mode="Markdown")
+            reply_formatted(call.message, response)
             pending_transcriptions.pop(chat_id, None)
         except Exception as e:
             bot.send_message(chat_id, f"❌ Erro ao gerar resumo: {e}")
@@ -1035,11 +1030,9 @@ def handle_audio_action(call):
                 f"os principais pontos discutidos e um plano de ação detalhado com os próximos passos:\n\n"
                 f"{transcription}{TELEGRAM_INSTRUCTION}"
             )
-            response = agent.process_agent_turn_silent(prompt)
-            
+            response = agent.process_agent_turn_silent(prompt, use_sys_prompt=True, use_history=True)
             db.save_audio_transcription(chat_id, audio_path, transcription, "Principais Pontos e Plano de Ação", response)
-            
-            bot.send_message(chat_id, response, parse_mode="Markdown")
+            reply_formatted(call.message, response)
             pending_transcriptions.pop(chat_id, None)
         except Exception as e:
             bot.send_message(chat_id, f"❌ Erro ao gerar resumo: {e}")
@@ -1047,209 +1040,6 @@ def handle_audio_action(call):
     elif action == "custom":
         user_states[chat_id] = "waiting_for_custom_instruction"
         bot.send_message(chat_id, "✍️ Digite a instrução personalizada para processar o áudio (ex: 'traduza para inglês' ou 'extraia datas'):")
-
-    elif action == "meeting_menu":
-        markup = InlineKeyboardMarkup()
-        btn_simple = InlineKeyboardButton("📝 Resumo Simples", callback_data="audio_action:simple")
-        btn_detailed = InlineKeyboardButton("📌 Pontos & Plano de Ação", callback_data="audio_action:detailed")
-        btn_custom = InlineKeyboardButton("✍️ Outra Instrução...", callback_data="audio_action:custom")
-        markup.row(btn_simple, btn_detailed)
-        markup.row(btn_custom)
-        
-        transcription_escaped = escape_markdown(transcription)
-        msg_text = (
-            f"🎙️ *Menu de Reunião / Transcrição:*\n\n"
-            f"_\"{transcription_escaped}\"_\n\n"
-            f"Escolha o que deseja fazer com esta transcrição:"
-        )
-        try:
-            bot.edit_message_text(msg_text, chat_id=chat_id, message_id=call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        except Exception:
-            bot.send_message(chat_id, msg_text, reply_markup=markup, parse_mode="Markdown")
-
-    elif action == "finance":
-        bot.send_chat_action(chat_id, 'typing')
-        fin_data = parse_financial_intent(transcription)
-        if fin_data:
-            pending_finance_entries[chat_id] = fin_data
-            markup = InlineKeyboardMarkup()
-            btn_confirm = InlineKeyboardButton("✅ Confirmar Lançamento", callback_data="finance_confirm:confirm")
-            btn_cancel = InlineKeyboardButton("❌ Cancelar", callback_data="finance_confirm:cancel")
-            markup.row(btn_confirm, btn_cancel)
-            card_text = format_finance_card_preview(fin_data, doc_type="Voz", original_text=transcription)
-            bot.send_message(chat_id, card_text, reply_markup=markup, parse_mode="Markdown")
-        else:
-            bot.send_message(
-                chat_id,
-                "⚠️ Não foi possível identificar automaticamente valores ou categoria claros neste áudio.\n"
-                "Exemplo ideal de voz: *\"Gastei 45 reais no almoço\"* ou *\"Recebi 300 reais de comissão\"*."
-            )
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("audio_action:"))
-def handle_audio_action(call):
-    chat_id = call.message.chat.id
-    action = call.data.split(":")[1]
-    
-    trans_data = pending_transcriptions.get(chat_id)
-    if not trans_data:
-        bot.answer_callback_query(call.id, "Nenhuma transcrição ativa encontrada.")
-        bot.send_message(chat_id, "⚠️ Desculpe, a transcrição expirou ou não foi encontrada. Envie o áudio novamente.")
-        return
-        
-    transcription = trans_data["text"]
-    audio_path = trans_data["audio_path"]
-    
-    bot.answer_callback_query(call.id)
-    
-    if action == "simple":
-        bot.send_message(chat_id, "📝 Gerando resumo simples...")
-        bot.send_chat_action(chat_id, 'typing')
-        try:
-            prompt = f"Faça um resumo simples e direto da seguinte transcrição de áudio:\\n\\n{transcription}{TELEGRAM_INSTRUCTION}"
-            response = agent.process_agent_turn_silent(prompt)
-            
-            db.save_audio_transcription(chat_id, audio_path, transcription, "Resumo Simples", response)
-            
-            bot.send_message(chat_id, response, parse_mode="Markdown")
-            pending_transcriptions.pop(chat_id, None)
-        except Exception as e:
-            bot.send_message(chat_id, f"❌ Erro ao gerar resumo: {e}")
-            
-    elif action == "detailed":
-        bot.send_message(chat_id, "📌 Gerando principais pontos e plano de ação...")
-        bot.send_chat_action(chat_id, 'typing')
-        try:
-            prompt = (
-                f"Analise a seguinte transcrição de áudio e forneça um resumo estruturado contendo "
-                f"os principais pontos discutidos e um plano de ação detalhado com os próximos passos:\n\n"
-                f"{transcription}{TELEGRAM_INSTRUCTION}"
-            )
-            response = agent.process_agent_turn_silent(prompt)
-            
-            db.save_audio_transcription(chat_id, audio_path, transcription, "Principais Pontos e Plano de Ação", response)
-            
-            bot.send_message(chat_id, response, parse_mode="Markdown")
-            pending_transcriptions.pop(chat_id, None)
-        except Exception as e:
-            bot.send_message(chat_id, f"❌ Erro ao gerar resumo: {e}")
-            
-    elif action == "custom":
-        user_states[chat_id] = "waiting_for_custom_instruction"
-        bot.send_message(chat_id, "✍️ Digite a instrução personalizada para processar o áudio (ex: 'traduza para inglês' ou 'extraia datas'):")
-
-    elif action == "meeting_menu":
-        markup = InlineKeyboardMarkup()
-        btn_simple = InlineKeyboardButton("📝 Resumo Simples", callback_data="audio_action:simple")
-        btn_detailed = InlineKeyboardButton("📌 Pontos & Plano de Ação", callback_data="audio_action:detailed")
-        btn_custom = InlineKeyboardButton("✍️ Outra Instrução...", callback_data="audio_action:custom")
-        markup.row(btn_simple, btn_detailed)
-        markup.row(btn_custom)
-        
-        transcription_escaped = escape_markdown(transcription)
-        msg_text = (
-            f"🎙️ *Menu de Reunião / Transcrição:*\n\n"
-            f"_\"{transcription_escaped}\"_\n\n"
-            f"Escolha o que deseja fazer com esta transcrição:"
-        )
-        try:
-            bot.edit_message_text(msg_text, chat_id=chat_id, message_id=call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        except Exception:
-            bot.send_message(chat_id, msg_text, reply_markup=markup, parse_mode="Markdown")
-
-    elif action == "finance":
-        bot.send_chat_action(chat_id, 'typing')
-        fin_data = parse_financial_intent(transcription)
-        if fin_data:
-            pending_finance_entries[chat_id] = fin_data
-            markup = InlineKeyboardMarkup()
-            btn_confirm = InlineKeyboardButton("✅ Confirmar Lançamento", callback_data="finance_confirm:confirm")
-            btn_cancel = InlineKeyboardButton("❌ Cancelar", callback_data="finance_confirm:cancel")
-            markup.row(btn_confirm, btn_cancel)
-            card_text = format_finance_card_preview(fin_data, doc_type="Voz", original_text=transcription)
-            bot.send_message(chat_id, card_text, reply_markup=markup, parse_mode="Markdown")
-        else:
-            bot.send_message(
-                chat_id,
-                "⚠️ Não foi possível identificar automaticamente valores ou categoria claros neste áudio.\n"
-                "Exemplo ideal de voz: *\"Gastei 45 reais no almoço\"* ou *\"Recebi 300 reais de comissão\"*."
-            )
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("finance_confirm:"))
-def handle_finance_confirmation(call):
-    chat_id = call.message.chat.id
-    action = call.data.split(":")[1]
-    
-    if action == "cancel":
-        pending_finance_entries.pop(chat_id, None)
-        bot.answer_callback_query(call.id, "Lançamento cancelado.")
-        try:
-            bot.edit_message_text(
-                "❌ *Lançamento financeiro cancelado.*",
-                chat_id=chat_id,
-                message_id=call.message.message_id,
-                parse_mode="Markdown"
-            )
-        except Exception:
-            pass
-        return
-        
-    if action == "confirm":
-        data = pending_finance_entries.pop(chat_id, None)
-        if not data:
-            bot.answer_callback_query(call.id, "Nenhum lançamento pendente encontrado.")
-            bot.send_message(chat_id, "⚠️ O lançamento pendente expirou ou já foi processado.")
-            return
-            
-        r_type = data.get("type", "despesa")
-        category = data.get("category", "Outros")
-        amount = float(data.get("amount", 0.0))
-        description = data.get("description", "")
-        due_date = data.get("due_date")
-        card_name = data.get("card_name")
-        installments = int(data.get("installments", 1) or 1)
-        
-        if card_name:
-            success = db.add_card_purchase(
-                card_name=card_name,
-                category=category,
-                total_amount=amount,
-                installments=installments,
-                description=description,
-                buy_date_str=due_date
-            )
-        else:
-            success = db.add_financial_record(r_type, category, amount, description, due_date)
-
-        bot.answer_callback_query(call.id, "Lançamento registrado com sucesso!")
-        if success:
-            due_display = due_date
-            try:
-                if due_date:
-                    due_display = datetime.strptime(due_date, "%Y-%m-%d").strftime("%d/%m/%Y")
-            except Exception:
-                pass
-                
-            icon = "🔴" if r_type.lower() == "despesa" else "🟢"
-            card_extra = f"\n• *Cartão:* 💳 {card_name} ({installments}x)" if (card_name and installments > 1) else (f"\n• *Cartão:* 💳 {card_name} (à vista)" if card_name else "")
-            msg = (
-                f"✅ *Lançamento Financeiro Registrado com Sucesso!*\n\n"
-                f"• *Tipo:* {icon} {r_type.capitalize()}\n"
-                f"• *Categoria:* {category}\n"
-                f"• *Valor:* `R$ {amount:.2f}`{card_extra}\n"
-                f"• *Descrição:* {description or 'N/A'}\n"
-                f"• *Data/Vencimento:* {due_display or 'Hoje'}"
-            )
-            try:
-                bot.edit_message_text(
-                    msg,
-                    chat_id=chat_id,
-                    message_id=call.message.message_id,
-                    parse_mode="Markdown"
-                )
-            except Exception:
-                bot.send_message(chat_id, msg, parse_mode="Markdown")
-        else:
-            bot.send_message(chat_id, "❌ Erro ao salvar registro no banco de dados.")
 
 # Reutiliza o extrator de PDF centralizado em tools.py
 extract_pdf_text = tools.extract_pdf_text
@@ -1318,29 +1108,25 @@ def handle_document_upload(message):
         uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
         os.makedirs(uploads_dir, exist_ok=True)
         
-        file_name = message.document.file_name
-        file_path = os.path.join(uploads_dir, file_name)
+        # Sanitiza o nome do arquivo contra Path Traversal (ex: ../../main.py)
+        from pathlib import Path
+        raw_name = message.document.file_name or f"documento_{int(time.time())}.bin"
+        file_name = os.path.basename(raw_name.replace("\\", "/")).lstrip(".")
+        file_name = re.sub(r'[^\w.\- ]', '_', file_name).strip() or f"documento_{int(time.time())}.bin"
+        
+        uploads_root = Path(uploads_dir).resolve()
+        resolved_path = (uploads_root / file_name).resolve()
+        if not resolved_path.is_relative_to(uploads_root):
+            bot.reply_to(message, "❌ Nome de arquivo inválido ou bloqueado por segurança.")
+            return
+        file_path = str(resolved_path)
         
         with open(file_path, 'wb') as new_file:
             new_file.write(downloaded_file)
             
         print(f"[DOCUMENTO] Salvo com sucesso em: {file_path}")
         
-        # Se for um CSV para importação financeira
-        if file_name.lower().endswith(".csv"):
-            bot.reply_to(message, f"📥 Arquivo CSV `{file_name}` recebido. Iniciando a importação financeira...")
-            dest_csv = os.path.join(uploads_dir, "finance.csv")
-            import shutil
-            shutil.copy(file_path, dest_csv)
-            
-            from meu_agente_cli.main import console
-            with console.capture() as capture:
-                handle_slash_command("/finance import")
-            output = strip_ansi(capture.get()).strip()
-            bot.reply_to(message, f"✅ *Resultado da Importação:*\n{output}", parse_mode="Markdown")
-            return
-            
-        # Para outros tipos de documentos, extraímos o texto
+        # Extrai o texto do documento (inclusive .csv, que segue para análise do agente / MCP)
         text_content = ""
         ext = os.path.splitext(file_name.lower())[1]
         
@@ -1429,68 +1215,30 @@ def handle_photo_upload(message):
         base64_str = base64.b64encode(downloaded_file).decode('utf-8')
         
         # Legenda/pergunta do usuário
-        caption = message.caption.strip() if message.caption else "O que está nesta imagem? Descreva e analise em detalhes."
+        caption = message.caption.strip() if message.caption else ""
         
-        # Informa o caminho da imagem no prompt para que a LLM o utilize em ferramentas se necessário
-        image_info = f"\n\n[IMAGEM SALVA NO SERVIDOR: O arquivo físico desta imagem foi salvo no caminho: {image_path}]"
-        
-        # Monta prompt multimodal que analisa comprovantes ou descreve a imagem
-        today_iso = datetime.now().strftime("%Y-%m-%d")
-        custom_caption = f" e considere esta instrução adicional: '{caption}'" if message.caption else ""
-        system_ocr_instruction = (
-            "Você é um assistente com visão computacional especialista em finanças pessoais e auditoria de documentos fiscais.\n"
-            f"Analise a imagem enviada{custom_caption}.\n\n"
-            "PRIMEIRO, determine se a imagem é um documento ou registro financeiro (como comprovante PIX, cupom fiscal, nota fiscal, fatura de cartão, recibo de pagamento ou boleto).\n\n"
-            "Se FOR um documento financeiro, responda EXCLUSIVAMENTE com um bloco JSON no seguinte formato:\n"
-            "{\n"
-            '  "is_financial": true,\n'
-            '  "type": "despesa" ou "receita",\n'
-            '  "category": "Alimentação | Supermercado | Farmácia | Saúde | Transporte | Moradia | Lazer | Educação | Salário | Outros",\n'
-            '  "amount": 0.00,\n'
-            '  "description": "nome do estabelecimento, recebedor ou item principal",\n'
-            f'  "due_date": "YYYY-MM-DD" // Data do comprovante ou hoje ({today_iso}) se não identificada\n'
-            "}\n\n"
-            "IMPORTANTE SOBRE DATAS NO BRASIL: O padrão nacional é DIA/MÊS/ANO (DD/MM/AAAA). "
-            f"Por exemplo: '02/09/2026' ou '02/09' significa dia 02 de SETEMBRO (e NUNCA dia 09 de fevereiro). "
-            f"Converta com precisão para ISO YYYY-MM-DD mantendo o dia e o mês corretos (ex: 02/09/2026 -> {today_iso}).\n\n"
-            "Se a imagem NÃO FOR um documento ou comprovante financeiro (ex: foto de pessoas, objetos, paisagens, documentos de texto gerais), responda normalmente em texto descrevendo o que vê na imagem ou respondendo à questão: "
-            f"'{caption}', sem utilizar ferramentas e sem o JSON."
-        )
+        if not caption:
+            user_text = "Analise esta imagem em detalhes. Se for um comprovante ou documento financeiro, descreva os dados e valores encontrados."
+        else:
+            user_text = (
+                f"{caption}\n\n"
+                f"[INSTRUÇÃO CONTEXTUAL: O usuário enviou esta imagem acompanhada da solicitação acima. "
+                f"Analise a imagem com visão computacional. Se a solicitação do usuário for registrar, anotar ou lançar despesa ou receita, "
+                f"ou consultar algo, utilize DIRETAMENTE a ferramenta correspondente das ferramentas disponíveis "
+                f"(ex: 'mcp_meu-financeiro_registrar_despesa' ou 'mcp_meu-financeiro_comprar_no_cartao') "
+                f"preenchendo os parâmetros extraídos do documento.]"
+            )
         
         multimodal_prompt = [
-            {"type": "text", "text": system_ocr_instruction},
+            {"type": "text", "text": user_text},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_str}"}}
         ]
         
-        bot.reply_to(message, "📸 Imagem recebida. Analisando dados e conteúdo visual...")
+        bot.reply_to(message, "📸 Imagem recebida. Analisando dados e executando com ferramentas...")
         
-        response = agent.process_agent_turn_silent(multimodal_prompt, use_sys_prompt=False, use_history=False)
+        # Executa com System Prompt COMPLETO do agente contendo todos os entry points do MCP!
+        response = agent.process_agent_turn_silent(multimodal_prompt, use_sys_prompt=True, use_history=True)
         
-        # Verifica se o modelo detectou documento financeiro e retornou JSON
-        match = re.search(r'\{.*\}', response, re.DOTALL)
-        if match:
-            try:
-                data = json.loads(match.group(0))
-                if data.get("is_financial") and float(data.get("amount", 0)) > 0:
-                    r_type = str(data.get("type", "despesa")).strip().lower()
-                    data["type"] = "receita" if "receita" in r_type else "despesa"
-                    data["amount"] = float(data.get("amount", 0))
-                    data["due_date"] = sanitize_financial_due_date(data.get("due_date"))
-                        
-                    pending_finance_entries[message.chat.id] = data
-                    
-                    markup = InlineKeyboardMarkup()
-                    btn_confirm = InlineKeyboardButton("✅ Confirmar Lançamento", callback_data="finance_confirm:confirm")
-                    btn_cancel = InlineKeyboardButton("❌ Cancelar", callback_data="finance_confirm:cancel")
-                    markup.row(btn_confirm, btn_cancel)
-                    
-                    card_text = format_finance_card_preview(data, doc_type="Comprovante/Recibo")
-                    bot.reply_to(message, card_text, reply_markup=markup, parse_mode="Markdown")
-                    return
-            except Exception as parse_ex:
-                print(f"[Warning] Falha no parse JSON de foto financeira: {parse_ex}")
-                
-        # Se não for financeiro, exibe a resposta normal em texto formatado
         reply_formatted(message, response)
         
     except Exception as e:

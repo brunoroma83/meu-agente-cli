@@ -1,12 +1,18 @@
 import hashlib
+import hmac
 import os
+import shlex
 import subprocess
 import getpass
-from typing import Tuple
+from typing import Optional, Tuple
 from meu_agente_cli.db import get_connection
 
-# Conjunto de executáveis considerados seguros por padrão
-SAFE_EXECUTABLES = {"ls", "pwd", "date", "whoami", "uptime", "free", "df", "uname", "echo", "cat", "gcloud"}
+# Conjunto de executáveis considerados seguros por padrão (somente leitura / inspeção básica)
+SAFE_EXECUTABLES = {"ls", "pwd", "date", "whoami", "uptime", "free", "df", "uname", "echo"}
+
+# Parâmetros de derivação de senha (PBKDF2-HMAC-SHA256)
+_PBKDF2_PREFIX = "pbkdf2_sha256"
+_PBKDF2_ITERATIONS = 200_000
 
 def calculate_signature(commands: list, password_hash: str) -> str:
     """Calcula uma assinatura hash auxiliar dos comandos (usada apenas como fallback)."""
@@ -46,11 +52,10 @@ def get_safe_executables() -> set:
                 return execs
                 
             # Busca a chave pública do banco
-            conn = get_connection()
-            with conn.cursor() as cur:
-                cur.execute("SELECT value FROM settings WHERE key = 'security_public_key'")
-                res = cur.fetchone()
-            conn.close()
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT value FROM settings WHERE key = 'security_public_key'")
+                    res = cur.fetchone()
             
             if not res:
                 print("[WARNING] Chave pública de segurança não encontrada. Ignorando comandos adicionais.")
@@ -96,11 +101,10 @@ def sign_safe_commands_file(password: str) -> bool:
         from cryptography.hazmat.primitives import serialization
         
         # Primeiro, verifica se as chaves existem
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT value FROM settings WHERE key = 'security_private_key_encrypted'")
-            res = cur.fetchone()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM settings WHERE key = 'security_private_key_encrypted'")
+                res = cur.fetchone()
         
         # Caso chaves não existam mas a senha de compatibilidade seja válida, gera as chaves RSA agora
         if not res:
@@ -108,11 +112,10 @@ def sign_safe_commands_file(password: str) -> bool:
                 print("[INFO] Gerando par de chaves RSA inicial para assinatura...")
                 if not configure_password(password):
                     return False
-                conn = get_connection()
-                with conn.cursor() as cur:
-                    cur.execute("SELECT value FROM settings WHERE key = 'security_private_key_encrypted'")
-                    res = cur.fetchone()
-                conn.close()
+                with get_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT value FROM settings WHERE key = 'security_private_key_encrypted'")
+                        res = cur.fetchone()
             else:
                 return False
                 
@@ -176,42 +179,61 @@ def set_safe_mode(enabled: bool):
 
 def is_command_safe(cmd_str: str) -> bool:
     """
-    Verifica se um comando shell é seguro para execução direta.
-    - Impede encadeadores de comando perigosos (; | & $ ` ( ) > < \n).
-    - O executável principal precisa estar na lista SAFE_EXECUTABLES ou na dinâmica.
+    Verifica se um comando shell é seguro para execução direta (sem shell).
+    - Impede metacaracteres de shell (; | & $ ` ( ) > < \\n \\r * ? ~ { } \\\\).
+    - Valida parsing com shlex.split.
+    - Exige executável simples (sem barra de caminho) presente na whitelist segura.
     """
+    if not isinstance(cmd_str, str):
+        return False
     cmd_clean = cmd_str.strip()
     if not cmd_clean:
         return False
         
-    # Caracteres perigosos que podem injetar outros comandos
-    dangerous_chars = [";", "|", "&", "$", "`", "(", ")", ">", "<", "\n"]
+    # Caracteres perigosos que podem injetar comandos ou expandir caminhos/globs no shell
+    dangerous_chars = [";", "|", "&", "$", "`", "(", ")", ">", "<", "\n", "\r", "*", "?", "~", "{", "}", "\\"]
     for char in dangerous_chars:
         if char in cmd_clean:
             return False
             
-    # Extrai o executável principal (primeira palavra)
-    parts = cmd_clean.split()
+    try:
+        parts = shlex.split(cmd_clean)
+    except ValueError:
+        return False
+
+    if not parts:
+        return False
+
     executable = parts[0]
-    
-    # Se o executável for caminhos relativos ou absolutos, pega o nome base
-    executable = os.path.basename(executable)
+    # Rejeita caminhos explícitos (ex: /tmp/ls ou ./ls) para impedir spoofing de binário
+    if "/" in executable or "\\" in executable or os.path.sep in executable:
+        return False
     
     return executable in get_safe_executables()
 
-def hash_password(password: str, salt: str = "meu_agente_sal_seguro") -> str:
-    """Retorna o hash SHA-256 da senha combinada com o salt."""
+def _legacy_sha256_hash(password: str, salt: str = "meu_agente_sal_seguro") -> str:
+    """Hash legado SHA-256 (mantido apenas para verificação e migração automática)."""
     salted = password + salt
     return hashlib.sha256(salted.encode('utf-8')).hexdigest()
+
+def hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    """Retorna o hash PBKDF2-HMAC-SHA256 da senha com salt aleatório."""
+    if salt is None:
+        salt_bytes = os.urandom(16)
+    elif isinstance(salt, str):
+        salt_bytes = salt.encode('utf-8')
+    else:
+        salt_bytes = salt
+    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt_bytes, _PBKDF2_ITERATIONS)
+    return f"{_PBKDF2_PREFIX}${_PBKDF2_ITERATIONS}${salt_bytes.hex()}${dk.hex()}"
 
 def has_password_configured() -> bool:
     """Verifica se já existe uma senha configurada no banco de dados settings."""
     try:
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT value FROM settings WHERE key = 'security_password_hash'")
-            res = cur.fetchone()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM settings WHERE key = 'security_password_hash'")
+                res = cur.fetchone()
         return res is not None
     except Exception:
         return False
@@ -243,42 +265,70 @@ def configure_password(password: str) -> bool:
             format=serialization.PublicFormat.SubjectPublicKeyInfo
         )
         
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO settings (key, value) VALUES ('security_password_hash', %s) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                (h,)
-            )
-            cur.execute(
-                "INSERT INTO settings (key, value) VALUES ('security_private_key_encrypted', %s) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                (private_pem.decode('utf-8'),)
-            )
-            cur.execute(
-                "INSERT INTO settings (key, value) VALUES ('security_public_key', %s) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                (public_pem.decode('utf-8'),)
-            )
-        conn.commit()
-        conn.close()
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO settings (key, value) VALUES ('security_password_hash', %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    (h,)
+                )
+                cur.execute(
+                    "INSERT INTO settings (key, value) VALUES ('security_private_key_encrypted', %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    (private_pem.decode('utf-8'),)
+                )
+                cur.execute(
+                    "INSERT INTO settings (key, value) VALUES ('security_public_key', %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    (public_pem.decode('utf-8'),)
+                )
+            conn.commit()
         return True
     except Exception as e:
         print(f"[ERROR] Erro ao configurar a senha no banco: {e}")
         return False
 
 def verify_password(password: str) -> bool:
-    """Verifica se a senha fornecida coincide com a configurada no banco."""
+    """
+    Verifica se a senha fornecida coincide com a configurada no banco (tempo constante).
+    Suporta migração automática de hashes legados SHA-256 para PBKDF2-HMAC-SHA256.
+    """
     try:
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT value FROM settings WHERE key = 'security_password_hash'")
-            res = cur.fetchone()
-        conn.close()
-        if not res:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM settings WHERE key = 'security_password_hash'")
+                res = cur.fetchone()
+        if not res or not res[0]:
             return False
         stored_hash = res[0]
-        return hash_password(password) == stored_hash
+
+        # Formato moderno: pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>
+        if stored_hash.startswith(f"{_PBKDF2_PREFIX}$"):
+            parts = stored_hash.split("$")
+            if len(parts) != 4:
+                return False
+            iterations = int(parts[1])
+            salt_bytes = bytes.fromhex(parts[2])
+            expected_hex = parts[3]
+            derived = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt_bytes, iterations).hex()
+            return hmac.compare_digest(derived, expected_hex)
+
+        # Compatibilidade com hash legado SHA-256 + upgrade transparente
+        legacy_hash = _legacy_sha256_hash(password)
+        if hmac.compare_digest(legacy_hash, stored_hash):
+            try:
+                upgraded = hash_password(password)
+                with get_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE settings SET value = %s WHERE key = 'security_password_hash'",
+                            (upgraded,)
+                        )
+                    conn.commit()
+            except Exception:
+                pass
+            return True
+        return False
     except Exception:
         return False
 
@@ -344,9 +394,33 @@ def decrypt_data(encrypted_data: bytes, password: str) -> str:
     # 4. Descompacta gzip
     return gzip.decompress(decrypted_compressed).decode('utf-8')
 
+def run_safe_command(cmd_str: str) -> Tuple[int, str, str]:
+    """
+    Executa um comando whitelisted diretamente sem invocar shell (shell=False via shlex.split).
+    """
+    if not is_command_safe(cmd_str):
+        return -1, "", "Erro: Comando rejeitado pela verificação de segurança."
+    try:
+        argv = shlex.split(cmd_str.strip())
+        res = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            timeout=30
+        )
+        out = res.stdout.decode('utf-8', errors='replace')
+        err = res.stderr.decode('utf-8', errors='replace')
+        return res.returncode, out, err
+    except subprocess.TimeoutExpired:
+        return -1, "", "Erro: O comando expirou (timeout de 30s)"
+    except FileNotFoundError:
+        return -1, "", f"Erro: Executável '{cmd_str.split()[0]}' não encontrado no PATH."
+    except Exception as e:
+        return -1, "", f"Erro na execução: {str(e)}"
+
 def run_bash_command(cmd_str: str) -> Tuple[int, str, str]:
     """
-    Executa o comando no WSL usando bash -c.
+    Executa o comando no WSL/Linux usando bash -c (apenas após aprovação explícita no Modo Não-Seguro).
     Retorna o código de saída, stdout e stderr garantindo que as strings
     não contenham caracteres surrogate inválidos (usando decode errors='replace').
     """

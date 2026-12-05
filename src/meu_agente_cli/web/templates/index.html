@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BROMA Agent — Terminal</title>
+  <link rel="stylesheet" href="/static/css/terminal.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
+</head>
+<body class="theme-broma-teal">
+  <div class="app-layout">
+    
+    <!-- ================================================================= -->
+    <!-- SIDEBAR ESQUERDA: NAVEGAÇÃO & GATEWAY STATUS                      -->
+    <!-- ================================================================= -->
+    <aside class="sidebar-left">
+      <div class="sidebar-brand">
+        <div class="brand-title">
+          <span class="brand-icon">⚡</span>
+          <div class="brand-text">
+            <span class="brand-name">BROMA</span>
+            <span class="brand-sub">AGENT</span>
+          </div>
+        </div>
+        <button id="btn-toggle-left" class="icon-btn" title="Recolher menu">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-item active" data-view="chat">
+          <span class="nav-prompt">&gt;</span>
+          <span class="nav-label">CHAT</span>
+        </button>
+        <button class="nav-item" data-view="sessions">
+          <span class="nav-icon">▤</span>
+          <span class="nav-label">SESSIONS</span>
+        </button>
+        <button class="nav-item" data-view="notes">
+          <span class="nav-icon">📁</span>
+          <span class="nav-label">FILES & MEMORY</span>
+        </button>
+        <button class="nav-item" data-view="agents">
+          <span class="nav-icon">🤖</span>
+          <span class="nav-label">MODELS & AGENTS</span>
+        </button>
+        <button class="nav-item" data-view="logs">
+          <span class="nav-icon">📜</span>
+          <span class="nav-label">LOGS</span>
+        </button>
+        <button class="nav-item" data-view="cron">
+          <span class="nav-icon">⏰</span>
+          <span class="nav-label">CRON</span>
+        </button>
+        <button class="nav-item" data-view="skills">
+          <span class="nav-icon">✦</span>
+          <span class="nav-label">SKILLS & TOOLS</span>
+        </button>
+        <button class="nav-item" data-view="mcp">
+          <span class="nav-icon">🔌</span>
+          <span class="nav-label">MCP SERVERS</span>
+        </button>
+        <button class="nav-item" data-view="channels">
+          <span class="nav-icon">📡</span>
+          <span class="nav-label">CHANNELS</span>
+        </button>
+        <button class="nav-item" data-view="config">
+          <span class="nav-icon">⚙</span>
+          <span class="nav-label">CONFIG</span>
+        </button>
+        <button class="nav-item" data-view="docs">
+          <span class="nav-icon">📖</span>
+          <span class="nav-label">DOCUMENTATION</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="system-status-card">
+          <div class="status-header">System</div>
+          <div class="status-row">
+            <span>Gateway Status:</span>
+            <span class="status-badge running"><span class="pulse-dot"></span> Running</span>
+          </div>
+          <div class="status-row">
+            <span>Active Sessions:</span>
+            <span id="active-session-count" class="mono-val">1</span>
+          </div>
+          <button id="btn-restart-gateway" class="terminal-btn-small">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+            Restart Gateway
+          </button>
+        </div>
+
+        <div class="footer-meta">
+          <div class="meta-row">
+            <span class="meta-pill">BROMA TEAL</span>
+            <span class="meta-lang">PT/EN</span>
+          </div>
+          <div class="meta-auth">
+            <span id="auth-status-label">admin via session</span>
+            <button id="btn-logout" class="icon-btn-small" title="Sair / Encerrar sessão" style="background:none;border:none;color:inherit;cursor:pointer;">↪</button>
+          </div>
+          <div class="meta-credit">
+            <span>v2.1.0</span>
+            <span>BROMA / CLI</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================================================================= -->
+    <!-- PAINEL CENTRAL: TERMINAL CHAT & VIEWS                             -->
+    <!-- ================================================================= -->
+    <main class="main-terminal">
+      <header class="terminal-header">
+        <div class="header-breadcrumb">
+          <span class="crumb-title" id="current-view-title">Chat</span>
+        </div>
+        <div class="header-right">
+          <span class="terminal-badge mono" id="header-workspace-badge">/app</span>
+          <button id="btn-clear-terminal" class="terminal-action-btn" title="Limpar conversa (Ctrl+L)">Clear</button>
+        </div>
+      </header>
+
+      <!-- VIEW: CHAT SIMULADOR TERMINAL -->
+      <section id="view-chat" class="view-panel active">
+        <div class="terminal-canvas" id="terminal-canvas">
+          
+          <!-- BANNER PIXEL ART BROMA-AGENT -->
+          <div class="broma-banner">
+            <pre class="pixel-logo">
+██████╗ ██████╗  ██████╗ ███╗   ███╗ █████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗
+██╔══██╗██╔══██╗██╔═══██╗████╗ ████║██╔══██╗     ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
+██████╔╝██████╔╝██║   ██║██╔████╔██║███████║     ███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║   
+██╔══██╗██╔══██╗██║   ██║██║╚██╔╝██║██╔══██║     ██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║   
+██████╔╝██║  ██║╚██████╔╝██║ ╚═╝ ██║██║  ██║     ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║   
+╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝     ╚═╝╚═╝  ╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝   </pre>
+            <div class="banner-sub">BROMA Agent · Assistente Pessoal Autônomo com Suporte a MCP</div>
+          </div>
+
+          <!-- TERMINAL WELCOME CARD -->
+          <div class="welcome-box">
+            <div class="welcome-ascii">
+              <pre>
+       ,  .  ,
+      (\.-./)
+     (/     \)
+      / \_,- \
+     (   . .  )
+      \_  =  /
+       /`---'\
+      / /   \ \
+     ( (     ) )
+     (  `---'  )
+      \       /
+       `-----'
+              </pre>
+            </div>
+            <div class="welcome-info">
+              <div class="welcome-headline">BROMA Agent</div>
+              
+              <div class="info-section">
+                <div class="info-title">• Available Tools</div>
+                <div class="info-tags" id="welcome-tools-tags">
+                  <span class="tag">weather</span>
+                  <span class="tag">finance</span>
+                  <span class="tag">news</span>
+                  <span class="tag">notes</span>
+                  <span class="tag">calculator</span>
+                  <span class="tag">mcp</span>
+                  <span class="tag">bash</span>
+                </div>
+              </div>
+
+              <div class="info-section">
+                <div class="info-title">• Available Skills &amp; MCP</div>
+                <div class="info-cmd-row">
+                  <a href="#" class="cmd-pill" onclick="switchView('skills')">.. tools</a>
+                  <span class="sep">•</span>
+                  <a href="#" class="cmd-pill" onclick="switchView('mcp')">.. skills</a>
+                  <span class="sep">•</span>
+                  <a href="#" class="cmd-pill" onclick="insertPrompt('/help')">/help for commands</a>
+                </div>
+              </div>
+
+              <div class="welcome-meta">
+                <span class="meta-item" id="welcome-model-name">gemma-4-31b-qat · Local Studio</span>
+                <span class="meta-item">/app</span>
+                <span class="meta-item" id="welcome-session-id">Session: 35bh83c3</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- HISTÓRICO DE MENSAGENS -->
+          <div class="terminal-stream" id="terminal-stream">
+            <!-- Mensagens renderizadas dinamicamente aqui -->
+          </div>
+
+          <div id="scroll-anchor"></div>
+        </div>
+
+        <!-- BARRA INFERIOR / PROMPT TERMINAL -->
+        <div class="terminal-bottom">
+          <div class="terminal-status-bar">
+            <div class="status-left">
+              <span id="agent-status-ticker">- starting agent.. | gemma 4 31b | voice off | 1 session</span>
+            </div>
+            <div class="status-right">
+              <span class="mono-path" id="prompt-path">/app</span>
+              <button id="btn-copy-last" class="btn-copy-terminal" title="Copiar última resposta">copy last response</button>
+            </div>
+          </div>
+
+          <div class="terminal-input-row">
+            <span class="prompt-symbol">&gt;</span>
+            <textarea id="terminal-input" class="terminal-input" placeholder='Digite sua mensagem... (Shift+Enter para quebra de linha)' rows="1" autocomplete="off" autofocus></textarea>
+            <span class="blinking-cursor">_</span>
+            <button id="btn-submit-prompt" class="btn-send-terminal">SEND ↵</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: FILES & MEMORY (NOTAS) -->
+      <section id="view-notes" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>📁 Memória de Longo Prazo &amp; Anotações</h2>
+            <p>Anotações e fatos salvos permanentemente no banco PostgreSQL que o agente consulta.</p>
+          </div>
+
+          <div class="terminal-card">
+            <div class="search-bar-row">
+              <input type="text" id="input-search-notes" class="terminal-input" placeholder="Pesquisar anotações na memória...">
+              <button class="terminal-btn" id="btn-search-notes">Buscar 🔍</button>
+              <button class="terminal-btn-ghost" id="btn-refresh-notes">Recarregar 🔄</button>
+            </div>
+          </div>
+
+          <div class="terminal-card">
+            <h3>Nova Anotação</h3>
+            <div class="add-note-row">
+              <textarea id="input-new-note" class="terminal-textarea" rows="2" placeholder="Digite uma nova nota ou fato que o agente deve memorizar..."></textarea>
+              <button class="terminal-btn primary" id="btn-add-note">Salvar na Memória 💾</button>
+            </div>
+          </div>
+
+          <div class="terminal-card">
+            <h3>Notas Registradas</h3>
+            <div class="table-responsive">
+              <table class="terminal-table" id="table-notes">
+                <thead>
+                  <tr>
+                    <th style="width: 80px;">ID</th>
+                    <th style="width: 160px;">Data</th>
+                    <th>Conteúdo</th>
+                    <th style="width: 100px;">Ação</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-notes">
+                  <tr><td colspan="4" class="text-center">Carregando notas...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: SERVIDORES MCP -->
+      <section id="view-mcp" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>🔌 Servidores MCP (Model Context Protocol)</h2>
+            <p>Integrações dinâmicas que fornecem ferramentas e dados externos ao agente.</p>
+          </div>
+
+          <div class="grid-2col">
+            <div class="terminal-card">
+              <h3>Conectar Novo Servidor MCP</h3>
+              <div id="mcp-feedback" class="form-feedback" style="display: none;"></div>
+              <form id="form-add-mcp">
+                <div class="form-group">
+                  <label for="mcp-name">Nome do Servidor:</label>
+                  <input type="text" id="mcp-name" class="terminal-input" placeholder="ex: flowcrm ou meu-financeiro" required autocomplete="off">
+                </div>
+                <div class="form-group">
+                  <label for="mcp-url">URL Endpoint:</label>
+                  <input type="text" id="mcp-url" class="terminal-input" placeholder="http://flowcrm:8000/mcp/sse ou http://localhost:8000/sse" required autocomplete="off">
+                </div>
+                <div class="form-group">
+                  <label for="mcp-key">API Key / Token (Opcional):</label>
+                  <input type="password" id="mcp-key" class="terminal-input" placeholder="Bearer Token" autocomplete="new-password">
+                </div>
+                <div class="form-group">
+                  <label for="mcp-transport">Transporte:</label>
+                  <select id="mcp-transport" class="terminal-select">
+                    <option value="sse">SSE (Server-Sent Events)</option>
+                    <option value="http">HTTP / REST</option>
+                  </select>
+                </div>
+                <div style="display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap;">
+                  <button type="submit" id="btn-save-mcp" class="terminal-btn primary">Salvar Servidor MCP 💾</button>
+                  <button type="button" id="btn-test-mcp" class="terminal-btn">Testar Conexão 🔌</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="terminal-card">
+              <h3>Inspecionar Ferramentas MCP</h3>
+              <div class="search-bar-row">
+                <input type="text" id="mcp-inspect-server" class="terminal-input" placeholder="Nome do servidor (vazio para todos)">
+                <button class="terminal-btn" id="btn-inspect-mcp" type="button">Inspecionar 🔍</button>
+              </div>
+              <div class="terminal-code-box" id="mcp-tools-output">
+                Clique em Inspecionar para consultar as ferramentas ativas nos servidores MCP.
+              </div>
+            </div>
+          </div>
+
+          <div class="terminal-card">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+              <h3 style="margin: 0;">Servidores MCP Configurados</h3>
+              <button id="btn-refresh-mcp" class="terminal-btn-small" type="button">Atualizar 🔄</button>
+            </div>
+            <table class="terminal-table" id="table-mcp">
+              <thead>
+                <tr>
+                  <th>Nome</th>
+                  <th>URL</th>
+                  <th>Transporte</th>
+                  <th>Status</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-mcp">
+                <tr><td colspan="5" class="text-center">Carregando servidores...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: AGENTES ESPECIALISTAS (AGENT HUB) -->
+      <section id="view-agents" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>🤖 Central de Agentes Especialistas (Agent Hub)</h2>
+            <p>Selecione a persona e o sistema de especialidade ativo para guiar as respostas do agente.</p>
+          </div>
+
+          <div class="agents-grid" id="agents-grid">
+            <!-- Cards de agentes renderizados dinamicamente -->
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: CRON JOBS -->
+      <section id="view-cron" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>⏰ Tarefas Agendadas (Cron Jobs)</h2>
+            <p>Tarefas em segundo plano executadas autonomamente pelo agente.</p>
+          </div>
+
+          <div class="terminal-card">
+            <h3>Criar Nova Tarefa Agendada</h3>
+            <form id="form-add-cron" onsubmit="event.preventDefault(); addCronJob();">
+              <div class="grid-2col">
+                <div class="form-group">
+                  <label>Nome da Tarefa:</label>
+                  <input type="text" id="cron-name" class="terminal-input" placeholder="ex: Resumo Diário da Manhã" required>
+                </div>
+                <div class="form-group">
+                  <label>Expressão Cron:</label>
+                  <input type="text" id="cron-expr" class="terminal-input" placeholder="0 8 * * * (todo dia às 08:00)" required>
+                </div>
+              </div>
+              <div class="form-group">
+                <label>Instrução / Prompt para o Agente:</label>
+                <textarea id="cron-prompt" class="terminal-textarea" rows="2" placeholder="Resuma as principais notícias e verifique cotações do dólar..." required></textarea>
+              </div>
+              <button type="submit" class="terminal-btn primary">Agendar Tarefa ⏰</button>
+            </form>
+          </div>
+
+          <div class="terminal-card">
+            <h3>Agendamentos Ativos</h3>
+            <table class="terminal-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Nome</th>
+                  <th>Cron</th>
+                  <th>Próxima Execução</th>
+                  <th>Última Execução</th>
+                  <th>Instrução</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-cron">
+                <tr><td colspan="7" class="text-center">Carregando cron jobs...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: LOGS DO SISTEMA -->
+      <section id="view-logs" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>📜 Logs do Sistema em Tempo Real</h2>
+            <p>Acompanhe chamadas de ferramentas, pensamento do modelo e rotinas internas.</p>
+          </div>
+
+          <div class="terminal-card">
+            <div class="search-bar-row">
+              <button class="terminal-btn primary" id="btn-refresh-logs">Atualizar Logs 🔄</button>
+              <label class="checkbox-label">
+                <input type="checkbox" id="auto-refresh-logs" checked> Auto-refresh (5s)
+              </label>
+            </div>
+            <pre class="terminal-log-view" id="log-output-box">Carregando logs...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: SKILLS & TOOLS -->
+      <section id="view-skills" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>✦ Habilidades e Ferramentas Nativas</h2>
+            <p>Catálogo de capacidades executáveis pelo agente durante os ciclos de raciocínio.</p>
+          </div>
+          <div class="skills-grid" id="skills-catalog-grid">
+            <!-- Populado via JS -->
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- ================================================================= -->
+    <!-- SIDEBAR DIREITA: MODELO & SESSÕES                                 -->
+    <!-- ================================================================= -->
+    <aside class="sidebar-right">
+      <div class="model-section">
+        <div class="section-title">MODEL</div>
+        <div class="model-picker-card">
+          <div class="model-info">
+            <span class="model-name" id="sidebar-model-name">gemma-4-31b-qat</span>
+            <span class="model-badge-live">Live</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sessions-section">
+        <div class="section-header-row">
+          <span class="section-title">SESSIONS</span>
+          <button id="btn-refresh-sessions" class="icon-btn-small" title="Recarregar sessões">🔄</button>
+        </div>
+
+        <div class="workspace-selector">
+          <span class="ws-label">WORKSPACE</span>
+          <select id="select-workspace" class="terminal-select-compact">
+            <option value="default">DEFAULT: ~</option>
+            <option value="projects">PROJECTS: /app</option>
+          </select>
+        </div>
+
+        <button id="btn-new-chat" class="btn-new-chat">
+          <span class="btn-icon">+</span> New chat
+        </button>
+
+        <div class="sessions-list" id="sessions-list">
+          <!-- Sessões renderizadas dinamicamente aqui -->
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <!-- MODAL DE AUTENTICAÇÃO TERMINAL -->
+  <div id="auth-modal" style="display:none; position:fixed; inset:0; background:rgba(7,15,20,0.92); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+    <div class="terminal-card" style="width:100%; max-width:420px; border:1px solid var(--accent, #2dd4bf); box-shadow:0 12px 40px rgba(0,0,0,0.6);">
+      <h3 style="margin-top:0;">🔐 Autenticação — BROMA Agent</h3>
+      <p style="font-size:13px; color:var(--text-muted); margin-bottom:14px;">
+        Informe o <code>WEB_AUTH_TOKEN</code> ou sua <strong>Senha de Segurança</strong> para acessar o terminal.
+      </p>
+      <form id="form-auth-login">
+        <div class="form-group">
+          <label for="input-auth-secret">Token / Senha de Segurança:</label>
+          <input type="password" id="input-auth-secret" class="terminal-input" placeholder="Digite sua senha ou token..." required autocomplete="current-password">
+        </div>
+        <div id="auth-error-msg" style="display:none; color:var(--red, #f87171); font-size:12px; margin:8px 0;"></div>
+        <button type="submit" id="btn-auth-submit" class="terminal-btn primary" style="width:100%; margin-top:8px;">Entrar no Terminal ↵</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/js/terminal.js"></script>
+</body>
+</html>

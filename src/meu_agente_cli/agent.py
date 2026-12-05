@@ -29,33 +29,42 @@ def render_agent_response(content: str) -> Group:
 def process_stream_speculative(stream_generator, console: Console):
     """
     Consome o gerador de streaming de forma especulativa.
-    - Se a resposta começar com '{' ou '```', assume que é uma chamada de ferramenta
-      e consome todo o fluxo silenciosamente para processá-la.
+    - Se a resposta começar com padrão de chamada de ferramenta (JSON, tags, call:),
+      assume que é uma chamada de ferramenta e consome todo o fluxo silenciosamente para processá-la.
     - Caso contrário, faz o streaming do texto normal renderizando em Markdown no terminal via Live display.
     Retorna (is_tool_call, full_content).
     """
     buffer = ""
     is_tool = False
     
+    TOOL_PREFIXES = ("{", "```", "<tool_call", "<|tool_call", "call:", "<function", "[TOOL_CALL", "[call:")
+    
     # Consome pequenos pedaços para inspecionar o início da resposta
     for chunk in stream_generator:
         buffer += chunk
         stripped = buffer.lstrip()
+        
+        # Se já confirmou um prefixo completo de ferramenta
+        if stripped.startswith(TOOL_PREFIXES):
+            is_tool = True
+            for rest in stream_generator:
+                buffer += rest
+            break
+            
+        # Se ainda pode ser o início de algum prefixo de ferramenta (ex: '<', '<tool', 'cal', '['),
+        # continua acumulando até acumular caracteres suficientes para ter certeza
+        is_candidate_prefix = any(prefix.startswith(stripped) for prefix in TOOL_PREFIXES)
+        if is_candidate_prefix and len(stripped) < 15:
+            continue
+            
+        # Se acumulou o suficiente ou não bate com nenhum prefixo de ferramenta, é texto normal
         if len(stripped) >= 3:
-            if stripped.startswith("{") or stripped.startswith("```"):
-                is_tool = True
-                # É uma ferramenta: consome todo o resto silenciosamente
-                for rest in stream_generator:
-                    buffer += rest
-                break
-            else:
-                # É texto normal: sai do loop de detecção mantendo o buffer released
-                buffer_released = buffer
-                break
+            buffer_released = buffer
+            break
     else:
-        # O fluxo terminou antes de acumular 3 caracteres
+        # O fluxo terminou antes de decidir no loop
         stripped = buffer.lstrip()
-        if stripped.startswith("{") or stripped.startswith("```"):
+        if stripped.startswith(TOOL_PREFIXES) or llm.parse_tool_call(buffer):
             is_tool = True
             
     if is_tool:
@@ -84,7 +93,7 @@ def handle_cli_tool_execution(command: str, console: Console) -> str:
     # Verifica a segurança do comando
     if security.is_command_safe(command):
         console.print(f"[bold green][Seguro][/bold green] Executando comando: [cyan]{command}[/cyan]")
-        code, out, err = security.run_bash_command(command)
+        code, out, err = security.run_safe_command(command)
         return f"Código de saída: {code}\nStdout: {out}\nStderr: {err}"
         
     # Se for comando inseguro
@@ -96,17 +105,15 @@ def handle_cli_tool_execution(command: str, console: Console) -> str:
         border_style="yellow"
     ))
     
-    # Se está em Modo Seguro, exige senha para ir para Não-Seguro
+    # Se está em Modo Seguro, exige senha apenas para autorizar este comando (sem desativar o Modo Seguro globalmente)
     if security.is_safe_mode():
-        console.print("[yellow]O agente está em Modo Seguro. Digite a senha de segurança para executar comandos não-seguros.[/yellow]")
+        console.print("[yellow]O agente está em Modo Seguro. Digite a senha de segurança para autorizar este comando.[/yellow]")
         password = getpass.getpass("Senha de Segurança: ")
         if not security.verify_password(password):
             console.print("[red]Erro: Senha incorreta! Execução bloqueada.[/red]")
             return "Erro: Senha de segurança incorreta. O comando foi bloqueado."
             
-        # Entra temporariamente no modo não-seguro para executar
-        console.print("[green]Senha validada. Entrando em Modo Não-Seguro para este comando.[/green]")
-        security.set_safe_mode(False)
+        console.print("[green]Senha validada para execução pontual (o Modo Seguro permanecerá ativo).[/green]")
         
     # Pergunta pela confirmação final do comando
     confirm = Confirm.ask(f"Deseja realmente executar o comando '[cyan]{command}[/cyan]'?", default=False)
@@ -118,6 +125,18 @@ def handle_cli_tool_execution(command: str, console: Console) -> str:
     console.print(f"[bold red][Não-Seguro][/bold red] Executando: [cyan]{command}[/cyan]")
     code, out, err = security.run_bash_command(command)
     return f"Código de saída: {code}\nStdout: {out}\nStderr: {err}"
+
+
+def _format_user_input_for_db(user_input: Any) -> str:
+    """Extrai texto limpo de mensagens multimodais para salvar no histórico do banco."""
+    if isinstance(user_input, list):
+        texts = [i.get("text", "") for i in user_input if isinstance(i, dict) and i.get("type") == "text"]
+        clean = " ".join(texts).strip()
+        # Remove eventuais instruções de sistema anexadas
+        if "\n\n[INSTRUÇÃO CONTEXTUAL:" in clean:
+            clean = clean.split("\n\n[INSTRUÇÃO CONTEXTUAL:")[0].strip()
+        return clean or "[Imagem / Mídia enviada]"
+    return str(user_input)
 
 def process_agent_turn(user_input: str, console: Console) -> None:
     """
@@ -164,7 +183,7 @@ def process_agent_turn(user_input: str, console: Console) -> None:
         
         if not is_tool and not tool_call:
             # Resposta direta ao usuário concluída (sem ferramenta encontrada)
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", response_text)
             console.print()  # Quebra de linha final
             check_and_trigger_memory_extraction()
@@ -174,7 +193,7 @@ def process_agent_turn(user_input: str, console: Console) -> None:
         if not tool_call:
             # Se falhou no parser de JSON mas parecia tool, exibe como texto
             console.print(response_text)
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", response_text)
             console.print()
             check_and_trigger_memory_extraction()
@@ -192,7 +211,7 @@ def process_agent_turn(user_input: str, console: Console) -> None:
             else:
                 final_text = f"🎙️ Tarefa de '{tool_name}' concluída com sucesso!\n\n{last_res}"
             console.print(render_agent_response(final_text))
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", final_text)
             console.print()
             check_and_trigger_memory_extraction()
@@ -202,7 +221,7 @@ def process_agent_turn(user_input: str, console: Console) -> None:
             last_res = executed_results.get(tool_name, "")
             final_text = f"A ferramenta '{tool_name}' já foi executada.\n\n{last_res}"
             console.print(render_agent_response(final_text))
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", final_text)
             console.print()
             check_and_trigger_memory_extraction()
@@ -238,7 +257,7 @@ def process_agent_turn(user_input: str, console: Console) -> None:
             else:
                 fallback_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n{executed_results.get('tts_tool', '')}"
             console.print(render_agent_response(fallback_msg))
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", fallback_msg)
         else:
             console.print("[red]Erro: Limite de iterações excedido pelo agente (loop de ferramentas).[/red]")
@@ -267,7 +286,7 @@ def execute_tool_by_name(tool_name: str, args: dict, console: Console, allow_int
             else:
                 # No modo não interativo (como Telegram), executamos apenas se for seguro!
                 if security.is_command_safe(cmd):
-                    code, out, err = security.run_bash_command(cmd)
+                    code, out, err = security.run_safe_command(cmd)
                     return f"Código de saída: {code}\nStdout: {out}\nStderr: {err}"
                 else:
                     return f"Erro: O comando '{cmd}' não está na whitelist e a execução remota de comandos não-seguros foi bloqueada."
@@ -355,7 +374,7 @@ def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_
         
         if not tool_call:
             # Resposta final do agente
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", response_text)
             check_and_trigger_memory_extraction()
             return response_text
@@ -372,7 +391,7 @@ def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_
                 final_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{last_res}"
             else:
                 final_msg = f"🎙️ Tarefa de '{tool_name}' concluída com sucesso!\n\n{last_res}"
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", final_msg)
             check_and_trigger_memory_extraction()
             return final_msg
@@ -380,7 +399,7 @@ def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_
         if executed_tools.count(tool_name) >= 2:
             last_res = executed_results.get(tool_name, "")
             final_msg = f"A ferramenta '{tool_name}' já foi executada.\n\nResultado:\n{last_res}"
-            db.save_chat_message("user", user_input)
+            db.save_chat_message("user", _format_user_input_for_db(user_input))
             db.save_chat_message("assistant", final_msg)
             check_and_trigger_memory_extraction()
             return final_msg
@@ -410,7 +429,7 @@ def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_
             final_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n**Texto narrado:**\n{narrated}\n\n{executed_results.get('tts_tool', '')}"
         else:
             final_msg = f"🎙️ O áudio foi gerado com sucesso!\n\n{executed_results.get('tts_tool', '')}"
-        db.save_chat_message("user", user_input)
+        db.save_chat_message("user", _format_user_input_for_db(user_input))
         db.save_chat_message("assistant", final_msg)
         check_and_trigger_memory_extraction()
         return final_msg
@@ -429,11 +448,9 @@ def run_silent_memory_extraction(user_name: str) -> None:
         if not history:
             return
             
-        # Formata o histórico para o prompt
+        # Formata o histórico para o prompt (get_chat_history já retorna em ordem cronológica)
         history_text = []
-        # get_chat_history retorna em ordem DESC (mais recente primeiro).
-        # Vamos inverter para apresentar na ordem correta da conversa
-        for sender, msg in reversed(history):
+        for sender, msg in history:
             history_text.append(f"{sender.capitalize()}: {msg}")
         history_formatted = "\n".join(history_text)
         
@@ -508,11 +525,10 @@ def check_and_trigger_memory_extraction() -> None:
             return
             
         # Conta mensagens do tipo 'user'
-        conn = db.get_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM chat_history WHERE sender = 'user'")
-            user_msg_count = cur.fetchone()[0]
-        conn.close()
+        with db.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM chat_history WHERE sender = 'user'")
+                user_msg_count = cur.fetchone()[0]
         
         # Dispara a cada 5 interações
         if user_msg_count > 0 and user_msg_count % 5 == 0:

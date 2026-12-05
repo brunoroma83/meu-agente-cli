@@ -26,8 +26,11 @@ def get_weather(city_name: str) -> str:
     """
     try:
         # 1. Geocodificação: busca latitude e longitude pelo nome da cidade
-        geocode_url = f"https://geocoding-api.open-meteo.com/v1/search?name={city_name}&count=1&language=pt&format=json"
-        geo_res = httpx.get(geocode_url, timeout=10)
+        geo_res = httpx.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": city_name, "count": 1, "language": "pt", "format": "json"},
+            timeout=10
+        )
         if geo_res.status_code != 200:
             return f"Erro ao buscar coordenadas da cidade '{city_name}': Código {geo_res.status_code}"
             
@@ -232,7 +235,7 @@ def execute_cli_command(command: str) -> Dict[str, Any]:
     """
     cmd = command.strip()
     if security.is_command_safe(cmd):
-        code, out, err = security.run_bash_command(cmd)
+        code, out, err = security.run_safe_command(cmd)
         return {
             "status": "executed",
             "exit_code": code,
@@ -261,38 +264,87 @@ def execute_cli_command(command: str) -> Dict[str, Any]:
 # FERRAMENTA: CALCULADORA MATEMÁTICA SEGURA
 # =====================================================================
 
+def _safe_eval_math_expr(expr_str: str) -> str:
+    """
+    Avalia expressões aritméticas via AST (sem eval), com limites contra DoS
+    por exponenciação gigante ou expressões muito longas.
+    """
+    import ast
+    import operator
+
+    MAX_EXPR_LEN = 200
+    MAX_AST_NODES = 64
+    MAX_EXPONENT = 1000
+
+    expr_clean = expr_str.strip()
+    if not expr_clean:
+        return "Erro: Expressão vazia."
+    if len(expr_clean) > MAX_EXPR_LEN:
+        return f"Erro: Expressão excede o limite de {MAX_EXPR_LEN} caracteres."
+
+    bin_ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+    }
+    unary_ops = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg,
+    }
+
+    try:
+        tree = ast.parse(expr_clean, mode="eval")
+    except SyntaxError:
+        return "Erro: Sintaxe matemática inválida."
+
+    if sum(1 for _ in ast.walk(tree)) > MAX_AST_NODES:
+        return "Erro: Expressão muito complexa."
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("Apenas constantes numéricas são permitidas.")
+            return node.value
+        if isinstance(node, ast.UnaryOp) and type(node.op) in unary_ops:
+            return unary_ops[type(node.op)](_eval(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in bin_ops:
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > MAX_EXPONENT or (abs(left) > 1e6 and abs(right) > 100):
+                    raise ValueError("Expoente acima do limite seguro permitido.")
+            return bin_ops[type(node.op)](left, right)
+        raise ValueError("Operação ou símbolo não permitido na expressão.")
+
+    try:
+        result = _eval(tree)
+        return str(result)
+    except ZeroDivisionError:
+        return "Erro: Divisão por zero."
+    except Exception as e:
+        return f"Erro: {str(e)}"
+
 def calculator_tool(expression: Optional[str] = None, expressions: Optional[Dict[str, str]] = None) -> str:
     """
-    Avalia uma ou mais expressões matemáticas de forma segura.
+    Avalia uma ou mais expressões matemáticas de forma segura (AST).
     Suporta expressões individuais (string) ou múltiplas em lote (dicionário {id: expressão}).
     """
-    import re
-    import json
-    
-    def evaluate_expr(expr_str: str) -> str:
-        expr_clean = expr_str.replace(" ", "")
-        # Valida se a expressão contém apenas dígitos, operadores (+, -, *, /, .) e parênteses
-        # Permite também '**' para potência
-        if not re.match(r'^[0-9\+\-\*\/\.\(\)]+$', expr_clean):
-            return "Erro: A expressão contém caracteres inválidos."
-        try:
-            result = eval(expr_clean, {"__builtins__": None}, {})
-            return str(result)
-        except ZeroDivisionError:
-            return "Erro: Divisão por zero."
-        except Exception as e:
-            return f"Erro: {str(e)}"
-            
     # Caso 1: Múltiplas expressões em lote
     if expressions:
         results = {}
         for expr_id, expr_str in expressions.items():
-            results[expr_id] = evaluate_expr(expr_str)
+            results[expr_id] = _safe_eval_math_expr(str(expr_str))
         return json.dumps(results, indent=2, ensure_ascii=False)
         
     # Caso 2: Expressão única
     if expression:
-        return f"Resultado: {evaluate_expr(expression)}"
+        return f"Resultado: {_safe_eval_math_expr(str(expression))}"
         
     return "Erro: Nenhuma expressão ou lote de expressões fornecido."
 
@@ -361,23 +413,70 @@ def profile_tool(action: str, category: str = "", content: str = "") -> str:
 # FERRAMENTAS E UTILITÁRIOS: EXTRAÇÃO E LEITURA DE PDFS
 # =====================================================================
 
-def extract_pdf_text(file_path: str, start_page: int = 1, end_page: Optional[int] = None) -> str:
+def _validate_local_file_path(file_path: str, allowed_extensions: Optional[set] = None):
     """
-    Extrai o conteúdo de texto de um arquivo PDF local usando PyPDF2.
-    Suporta filtro por intervalo de páginas (start_page até end_page).
-    Retorna o texto estruturado por páginas ou mensagem informativa de erro/aviso.
+    Valida um caminho local para leitura de arquivos por ferramentas (PDF / Áudio):
+    - Bloqueia arquivos sensíveis (.env, credentials.json, token.json, chaves SSH).
+    - Restringe por padrão aos diretórios uploads/ e docs/ do projeto (ou ALLOWED_FILE_DIRS),
+      a menos que ALLOW_UNRESTRICTED_LOCAL_FILE_READ=true esteja definido.
+    Retorna (Path | None, error_msg | None).
     """
+    import os
     from pathlib import Path
-    from PyPDF2 import PdfReader
 
     clean_path = str(file_path).strip().strip("'\"")
+    if not clean_path or "\x00" in clean_path:
+        return None, "[Erro: Caminho de arquivo inválido.]"
+
     path_obj = Path(clean_path).expanduser().resolve()
 
-    if not path_obj.exists():
-        return f"[Erro: Arquivo PDF não encontrado em '{clean_path}']"
+    # Bloqueio incondicional de arquivos sensíveis
+    blocked_names = {".env", "credentials.json", "token.json", "id_rsa", "id_ed25519", "shadow", "passwd"}
+    if path_obj.name.lower() in blocked_names or ".ssh" in path_obj.parts:
+        return None, f"[Erro: Acesso negado ao arquivo protegido '{path_obj.name}'.]"
 
+    if allowed_extensions and path_obj.suffix.lower() not in allowed_extensions:
+        return None, f"[Erro: Extensão '{path_obj.suffix}' não permitida para esta ferramenta.]"
+
+    unrestricted = os.environ.get("ALLOW_UNRESTRICTED_LOCAL_FILE_READ", "").strip().lower() in ("1", "true", "yes")
+    if not unrestricted:
+        project_root = Path(__file__).parent.parent.parent.resolve()
+        allowed_roots = [
+            (project_root / "uploads").resolve(),
+            (project_root / "docs").resolve(),
+            (Path.cwd() / "uploads").resolve(),
+        ]
+        extra_dirs = os.environ.get("ALLOWED_FILE_DIRS", "")
+        for d in extra_dirs.split(os.pathsep):
+            if d.strip():
+                allowed_roots.append(Path(d.strip()).expanduser().resolve())
+
+        if not any(path_obj.is_relative_to(root) for root in allowed_roots):
+            return None, (
+                f"[Erro: Acesso negado. Por segurança, arquivos devem estar em 'uploads/' ou 'docs/' "
+                f"(caminho informado: '{clean_path}').]"
+            )
+
+    if not path_obj.exists():
+        return None, f"[Erro: Arquivo não encontrado em '{clean_path}']"
     if not path_obj.is_file():
-        return f"[Erro: O caminho informado não é um arquivo: '{clean_path}']"
+        return None, f"[Erro: O caminho informado não é um arquivo: '{clean_path}']"
+
+    return path_obj, None
+
+def extract_pdf_text(file_path: str, start_page: int = 1, end_page: Optional[int] = None, max_chars: int = 30000) -> str:
+    """
+    Extrai o conteúdo de texto de um arquivo PDF local usando pypdf (fallback PyPDF2).
+    Suporta filtro por intervalo de páginas (start_page até end_page) e limite de caracteres.
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        from PyPDF2 import PdfReader
+
+    path_obj, err = _validate_local_file_path(file_path, allowed_extensions={".pdf"})
+    if err:
+        return err
 
     try:
         with open(path_obj, "rb") as f:
@@ -409,9 +508,15 @@ def extract_pdf_text(file_path: str, start_page: int = 1, end_page: Optional[int
                     f"mas nenhum texto legível foi extraído. O documento pode conter apenas imagens ou páginas digitalizadas]"
                 )
 
+            if max_chars and len(full_text) > max_chars:
+                full_text = (
+                    full_text[:max_chars]
+                    + f"\n\n... [Texto truncado em {max_chars} caracteres. Use start_page/end_page para ler páginas específicas.]"
+                )
+
             return full_text
     except Exception as e:
-        return f"[Erro ao ler PDF '{clean_path}': {str(e)}]"
+        return f"[Erro ao ler PDF '{file_path}': {str(e)}]"
 
 def pdf_tool(file_path: str, start_page: int = 1, end_page: Optional[int] = None) -> str:
     """
@@ -577,12 +682,12 @@ def transcribe_audio_tool(file_path: str, context_length: Optional[int] = 2500) 
     Transcreve arquivos de áudio (M4A, MP3, WAV, etc.), salva a transcrição
     completa em um arquivo .txt e retorna o texto limitado ao context_length.
     """
-    from pathlib import Path
     from meu_agente_cli.speech_to_text import transcrever_arquivo_audio
     
-    p = Path(file_path)
-    if not p.exists():
-        return f"[ERRO] Arquivo de áudio não encontrado: {file_path}"
+    audio_exts = {".wav", ".mp3", ".ogg", ".oga", ".m4a", ".flac", ".aac", ".opus", ".webm", ".mp4"}
+    p, err = _validate_local_file_path(file_path, allowed_extensions=audio_exts)
+    if err:
+        return f"[ERRO] {err}"
         
     transcription = transcrever_arquivo_audio(str(p))
     if not transcription or not transcription.strip():

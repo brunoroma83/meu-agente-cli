@@ -1,3 +1,4 @@
+import os
 import sys
 import getpass
 from rich.console import Console
@@ -490,12 +491,19 @@ def handle_slash_command(cmd_input: str) -> bool:
             "- [green]/unsafe[/green]: Desativa o Modo Seguro (requer senha de segurança).\n"
             "- [green]/notes[/green]: Gerencia notas (lista tudo).\n"
             "- [green]/cron[/green]: Gerencia cronjobs (lista tudo). Use [green]/cron add <nome> <cron_expr> <prompt>[/green] para agendar.\n"
+            "- [green]/web[/green]: Inicia a interface web terminal ultraleve (estilo BROMA Agent).\n"
             "- [green]/backup[/green]: Cria uma cópia de segurança criptografada com senha do banco de dados.\n"
             "- [green]/restore [caminho][/green]: Restaura um backup criptografado (permite escolher de uma lista se o caminho for omitido).\n"
             "- [green]/exit[/green] ou [green]/quit[/green]: Encerra o assistente.",
             title="Ajuda do Meu Agente CLI"
         ))
         
+    elif command in ("/web", "/dashboard", "/broma", "/hermes"):
+        from meu_agente_cli.web.server import run_server
+        console.print("[bold green]Iniciando Terminal Web BROMA Agent...[/bold green]")
+        run_server()
+        return True
+
     elif command == "/clear":
         if db.clear_chat_history():
             console.print("[bold green]Histórico de conversa limpo com sucesso![/bold green] O contexto do agente foi resetado.")
@@ -644,7 +652,7 @@ def handle_slash_command(cmd_input: str) -> bool:
                 
             sugestoes = {
                 "openai": ["gpt-4o", "gpt-4o-mini", "o1-mini", "o1-preview"],
-                "gemini": ["gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash-exp"],
+                "gemini": ["gemini-2.5-flash", "gemini-2.5-pro"],
                 "claude": ["claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"],
                 "deepseek": ["deepseek-chat", "deepseek-coder"],
                 "qwen": ["qwen-turbo", "qwen-plus", "qwen-max"],
@@ -832,7 +840,6 @@ def handle_slash_command(cmd_input: str) -> bool:
             sql_dump = db.generate_sql_dump()
             encrypted_bytes = security.encrypt_data(sql_dump, password)
             
-            import os
             from datetime import datetime
             backups_dir = os.path.join(os.getcwd(), "backups")
             os.makedirs(backups_dir, exist_ok=True)
@@ -849,7 +856,6 @@ def handle_slash_command(cmd_input: str) -> bool:
             console.print(f"[bold red][ERRO][/bold red] Falha ao gerar backup: {e}")
             
     elif command == "/restore":
-        import os
         backups_dir = os.path.join(os.getcwd(), "backups")
         
         # Determina o arquivo de backup

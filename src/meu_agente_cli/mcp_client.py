@@ -9,6 +9,38 @@ import concurrent.futures
 
 import meu_agente_cli.db as db
 
+# Patch para suportar servidores MCP atrás de proxies reversos (Cloudflare / Nginx) que convertem
+# HTTPS em HTTP nos redirects de trailing slash (ex: 307 para /messages/)
+try:
+    import mcp.shared._httpx_utils as _mcp_httpx_utils
+    _orig_next_req = _mcp_httpx_utils.next_request_within_origin
+    _orig_within_origin = _mcp_httpx_utils._within_origin
+
+    def _patched_next_request_within_origin(response):
+        next_req = response.next_request
+        if next_req is not None:
+            sent = response.request
+            if sent.url.host == next_req.url.host and sent.url.scheme == "https" and next_req.url.scheme == "http":
+                fixed_url = next_req.url.copy_with(scheme="https")
+                if hasattr(response.request, "_client"):
+                    next_req = response.request._client.build_request(
+                        next_req.method, fixed_url, headers=next_req.headers, content=next_req.content
+                    )
+                else:
+                    next_req.url = fixed_url
+                response._next_request = next_req
+        return _orig_next_req(response)
+
+    def _patched_within_origin(url, location):
+        if url.host == location.host:
+            return True
+        return _orig_within_origin(url, location)
+
+    _mcp_httpx_utils.next_request_within_origin = _patched_next_request_within_origin
+    _mcp_httpx_utils._within_origin = _patched_within_origin
+except Exception as _patch_err:
+    pass
+
 logger = logging.getLogger(__name__)
 
 # Cache em memória para ferramentas descobertas dos servidores MCP
@@ -31,7 +63,7 @@ def get_candidate_urls(url: str) -> List[str]:
         return [_RESOLVED_URLS[clean_u]]
 
     candidates = [clean_u]
-    is_docker = os.path.exists("/.dockerenv") or os.environ.get("DB_HOST") == "db"
+    is_docker = os.path.exists("/.dockerenv") or os.environ.get("DB_HOST") in ("postgres", "postgres_dev", "db")
     if is_docker:
         if "://localhost" in clean_u:
             candidates.append(clean_u.replace("://localhost", "://host.docker.internal"))
@@ -57,8 +89,8 @@ def build_headers(api_key: Optional[str] = None, custom_headers: Optional[Dict[s
 
     return headers
 
-def run_async(coro):
-    """Executa uma corrotina assíncrona de forma segura tanto em contextos síncronos quanto com event loops ativos."""
+def run_async(coro, timeout: Optional[float] = None):
+    """Executa uma corrotina assíncrona de forma segura tanto em contextos síncronos quanto com event loops ativos com timeout estrito."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -66,30 +98,38 @@ def run_async(coro):
 
     if loop and loop.is_running():
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            return executor.submit(asyncio.run, coro).result()
+            fut = executor.submit(asyncio.run, coro)
+            return fut.result(timeout=timeout)
     else:
+        if timeout is not None:
+            async def _with_timeout():
+                return await asyncio.wait_for(coro, timeout=timeout)
+            return asyncio.run(_with_timeout())
         return asyncio.run(coro)
 
-async def _sse_list_tools(target_url: str, headers: Dict[str, str], timeout: float = 10.0) -> List[Dict[str, Any]]:
-    """Conecta ao servidor MCP via SSE e lista as ferramentas disponíveis."""
+async def _sse_list_tools(target_url: str, headers: Dict[str, str], timeout: float = 6.0) -> List[Dict[str, Any]]:
+    """Conecta ao servidor MCP via SSE e lista as ferramentas disponíveis com timeout estrito."""
     from mcp.client.sse import sse_client
     from mcp.client.session import ClientSession
 
-    async with sse_client(target_url, headers=headers, timeout=timeout) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            result = await session.list_tools()
-            tools_list = []
-            for t in result.tools:
-                schema = getattr(t, "inputSchema", None) or getattr(t, "input_schema", {})
-                if hasattr(schema, "model_dump"):
-                    schema = schema.model_dump()
-                tools_list.append({
-                    "name": t.name,
-                    "description": t.description or "",
-                    "input_schema": schema or {}
-                })
-            return tools_list
+    async def _do_list():
+        async with sse_client(target_url, headers=headers, timeout=timeout) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.list_tools()
+                tools_list = []
+                for t in result.tools:
+                    schema = getattr(t, "inputSchema", None) or getattr(t, "input_schema", {})
+                    if hasattr(schema, "model_dump"):
+                        schema = schema.model_dump()
+                    tools_list.append({
+                        "name": t.name,
+                        "description": t.description or "",
+                        "input_schema": schema or {}
+                    })
+                return tools_list
+
+    return await asyncio.wait_for(_do_list(), timeout=timeout)
 
 async def _http_jsonrpc_list_tools(target_url: str, headers: Dict[str, str], timeout: float = 10.0) -> List[Dict[str, Any]]:
     """Fallback: Envia requisição JSON-RPC direta via HTTP POST para servidores MCP que não utilizam SSE puro."""
@@ -184,31 +224,31 @@ def test_mcp_connection(url: str, api_key: Optional[str] = None, transport: str 
         # 1. Tenta SSE
         if transport == "sse" or "/sse" in candidate.lower():
             try:
-                tools = run_async(_sse_list_tools(candidate, req_headers))
+                tools = run_async(_sse_list_tools(candidate, req_headers, timeout=12.0), timeout=15.0)
                 _RESOLVED_URLS[url.strip()] = candidate
                 return True, f"Conexão SSE estabelecida com sucesso. {len(tools)} ferramentas localizadas.", tools
-            except Exception as e_sse:
+            except BaseException as e_sse:
                 last_err = f"SSE: {e_sse}"
                 logger.debug("Tentativa SSE falhou para %s: %s. Tentando JSON-RPC HTTP...", candidate, e_sse)
                 try:
-                    tools = run_async(_http_jsonrpc_list_tools(candidate, req_headers))
+                    tools = run_async(_http_jsonrpc_list_tools(candidate, req_headers, timeout=8.0), timeout=10.0)
                     _RESOLVED_URLS[url.strip()] = candidate
                     return True, f"Conexão HTTP JSON-RPC estabelecida. {len(tools)} ferramentas localizadas.", tools
-                except Exception as e_http:
+                except BaseException as e_http:
                     last_err = f"SSE ({e_sse}) / HTTP ({e_http})"
         else:
             # 2. Tenta HTTP primeiro
             try:
-                tools = run_async(_http_jsonrpc_list_tools(candidate, req_headers))
+                tools = run_async(_http_jsonrpc_list_tools(candidate, req_headers, timeout=8.0), timeout=10.0)
                 _RESOLVED_URLS[url.strip()] = candidate
                 return True, f"Conexão HTTP JSON-RPC estabelecida. {len(tools)} ferramentas localizadas.", tools
-            except Exception as e_http:
+            except BaseException as e_http:
                 last_err = f"HTTP: {e_http}"
                 try:
-                    tools = run_async(_sse_list_tools(candidate, req_headers))
+                    tools = run_async(_sse_list_tools(candidate, req_headers, timeout=12.0), timeout=15.0)
                     _RESOLVED_URLS[url.strip()] = candidate
                     return True, f"Conexão SSE estabelecida. {len(tools)} ferramentas localizadas.", tools
-                except Exception as e_sse:
+                except BaseException as e_sse:
                     last_err = f"HTTP ({e_http}) / SSE ({e_sse})"
 
     return False, f"Falha ao conectar em todas as tentativas ({last_err})", []
@@ -228,16 +268,28 @@ def fetch_server_tools(server_data: Dict[str, Any], force_refresh: bool = False)
     transport = server_data.get("transport", "sse")
     headers = server_data.get("headers", {})
 
-    success, msg, tools = test_mcp_connection(url, api_key, transport, headers)
-    if success:
+    try:
+        success, msg, tools = test_mcp_connection(url, api_key, transport, headers)
+        if success:
+            _MCP_CACHE[name] = {
+                "tools": tools,
+                "timestamp": now
+            }
+            return tools
+        else:
+            logger.warning("Não foi possível carregar ferramentas do servidor MCP '%s': %s", name, msg)
+            _MCP_CACHE[name] = {
+                "tools": [],
+                "timestamp": now
+            }
+            return _MCP_CACHE.get(name, {}).get("tools", [])
+    except BaseException as be:
+        logger.warning("Exceção ao carregar servidor MCP '%s': %s", name, be)
         _MCP_CACHE[name] = {
-            "tools": tools,
+            "tools": [],
             "timestamp": now
         }
-        return tools
-    else:
-        logger.warning("Não foi possível carregar ferramentas do servidor MCP '%s': %s", name, msg)
-        return _MCP_CACHE.get(name, {}).get("tools", [])
+        return []
 
 def sync_all_active_tools(force_refresh: bool = False) -> Dict[str, List[Dict[str, Any]]]:
     """Sincroniza ferramentas de todos os servidores MCP ativos no banco de dados."""
@@ -337,13 +389,13 @@ def call_mcp_tool(server_name: str, actual_tool_name: str, arguments: dict) -> s
                     last_err = f"SSE ({e_sse}) / HTTP ({e_http})"
         else:
             try:
-                res = run_async(_http_jsonrpc_call_tool(candidate, actual_tool_name, arguments, headers))
+                res = run_async(_http_jsonrpc_call_tool(candidate, actual_tool_name, clean_args, headers))
                 _RESOLVED_URLS[url.strip()] = candidate
                 return res
             except Exception as e_http:
                 last_err = str(e_http)
                 try:
-                    res = run_async(_sse_call_tool(candidate, actual_tool_name, arguments, headers))
+                    res = run_async(_sse_call_tool(candidate, actual_tool_name, clean_args, headers))
                     _RESOLVED_URLS[url.strip()] = candidate
                     return res
                 except Exception as e_sse:

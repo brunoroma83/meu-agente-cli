@@ -2344,6 +2344,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "dotenv" },
     { name = "edge-tts" },
+    { name = "fastapi" },
     { name = "feedparser" },
     { name = "google-api-python-client" },
     { name = "google-auth-httplib2" },
@@ -2365,6 +2366,7 @@ dependencies = [
     { name = "scikit-learn", version = "1.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "speechrecognition" },
     { name = "tqdm" },
+    { name = "uvicorn" },
     { name = "yfinance" },
 ]
 
@@ -2381,6 +2383,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "dotenv", specifier = ">=0.9.9" },
     { name = "edge-tts", specifier = ">=7.2.8" },
+    { name = "fastapi", specifier = ">=0.115.0" },
     { name = "feedparser", specifier = ">=6.0.14" },
     { name = "google-api-python-client", specifier = ">=2.200.0" },
     { name = "google-auth-httplib2", specifier = ">=0.4.2" },
@@ -2400,6 +2403,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.7.2" },
     { name = "speechrecognition", specifier = ">=3.17.0" },
     { name = "tqdm", specifier = ">=4.70.0" },
+    { name = "uvicorn", specifier = ">=0.30.0" },
     { name = "yfinance", specifier = ">=1.5.2" },
 ]
 
