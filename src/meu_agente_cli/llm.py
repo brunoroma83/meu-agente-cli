@@ -1,9 +1,10 @@
 import os
+import math
 import httpx
 import json
 import re
 from contextvars import ContextVar
-from typing import List, Dict, Any, Generator, Optional, Callable
+from typing import List, Dict, Any, Generator, Optional, Callable, Tuple
 from meu_agente_cli.config import get_lm_studio_url, clean_string
 
 from pathlib import Path
@@ -126,6 +127,9 @@ class LLMProviderError(Exception):
         self.status_code = status_code
 
 _failover_callback_var: ContextVar[Optional[Callable]] = ContextVar("llm_failover_callback", default=None)
+_usage_source_var: ContextVar[str] = ContextVar("llm_usage_source", default="chat")
+_usage_callback_var: ContextVar[Optional[Callable]] = ContextVar("llm_usage_callback", default=None)
+_current_call_meta_var: ContextVar[Optional[Dict[str, Any]]] = ContextVar("llm_current_call_meta", default=None)
 
 def set_failover_callback(cb):
     """Define um callback isolado por contexto/thread chamado quando ocorre failover: cb(primary_prov, primary_model, backup_prov, backup_model, error_reason)."""
@@ -137,6 +141,104 @@ def reset_failover_callback(token=None):
         _failover_callback_var.reset(token)
     else:
         _failover_callback_var.set(None)
+
+def set_usage_context(source: str = "chat", callback: Optional[Callable] = None):
+    """Define origem (web/cli/telegram/cron/memory) e callback opcional de uso de tokens para o contexto atual."""
+    src_tok = _usage_source_var.set(source or "chat")
+    cb_tok = _usage_callback_var.set(callback)
+    return (src_tok, cb_tok)
+
+def reset_usage_context(tokens=None):
+    """Restaura os ContextVars de telemetria de tokens."""
+    if tokens is not None:
+        src_tok, cb_tok = tokens
+        _usage_source_var.reset(src_tok)
+        _usage_callback_var.reset(cb_tok)
+    else:
+        _usage_source_var.set("chat")
+        _usage_callback_var.set(None)
+
+def _estimate_tokens_from_text(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 4))
+
+def _estimate_tokens_from_messages(payload_messages: List[Dict[str, Any]]) -> int:
+    total = 0
+    for m in payload_messages:
+        content = m.get("content", "")
+        total += 4  # overhead aproximado de role/delimitadores
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict):
+                    if item.get("type") == "text":
+                        total += _estimate_tokens_from_text(str(item.get("text", "")))
+                    elif item.get("type") in ("image_url", "image"):
+                        total += 256  # estimativa conservadora por imagem (sem contar base64 bruto)
+                else:
+                    total += _estimate_tokens_from_text(str(item))
+        else:
+            total += _estimate_tokens_from_text(str(content))
+    return max(1, total) if payload_messages else 0
+
+def _record_usage_metrics(
+    provider: str,
+    model: str,
+    payload_messages: List[Dict[str, Any]],
+    output_text: str,
+    input_tokens: Optional[int],
+    output_tokens: Optional[int],
+) -> None:
+    """Registra consumo de tokens (exato da API ou estimativa fallback) no banco e notifica callback do contexto."""
+    is_estimated = False
+    if input_tokens is None or output_tokens is None:
+        is_estimated = True
+        if input_tokens is None:
+            input_tokens = _estimate_tokens_from_messages(payload_messages)
+        if output_tokens is None:
+            output_tokens = _estimate_tokens_from_text(output_text)
+
+    in_tok = max(0, int(input_tokens))
+    out_tok = max(0, int(output_tokens))
+    meta = _current_call_meta_var.get() or {}
+    llm_config_id = meta.get("llm_config_id")
+    llm_name = meta.get("llm_name") or f"{provider.upper()} ({model})"
+    is_failover = bool(meta.get("is_failover", False))
+    source = _usage_source_var.get() or "chat"
+
+    try:
+        from meu_agente_cli import db
+        db.record_llm_token_usage(
+            llm_config_id=llm_config_id,
+            llm_name=llm_name,
+            provider=provider,
+            model=model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            is_estimated=is_estimated,
+            source=source,
+            is_failover=is_failover,
+        )
+    except Exception:
+        pass
+
+    cb = _usage_callback_var.get()
+    if cb:
+        try:
+            cb({
+                "llm_config_id": llm_config_id,
+                "llm_name": llm_name,
+                "provider": provider,
+                "model": model,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok + out_tok,
+                "is_estimated": is_estimated,
+                "source": source,
+                "is_failover": is_failover,
+            })
+        except Exception:
+            pass
 
 def notify_failover(p_prov: str, p_mod: str, b_prov: str, b_mod: str, reason: str):
     """Notifica nos logs e via callback de contexto sobre o failover acionado."""
@@ -154,42 +256,99 @@ def _resolve_provider_target(provider: str, api_key: str, base_url: str):
     """Retorna (provider, url, headers, is_claude) para o provedor dado."""
     headers = {"Content-Type": "application/json"}
     is_claude = False
+    clean_base = base_url.strip().rstrip('/') if base_url else ""
     
     if provider == "openai":
-        url = "https://api.openai.com/v1"
+        url = clean_base or "https://api.openai.com/v1"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "gemini":
-        url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        url = clean_base or "https://generativelanguage.googleapis.com/v1beta/openai"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "deepseek":
-        url = "https://api.deepseek.com/v1"
+        url = clean_base or "https://api.deepseek.com/v1"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "qwen":
-        url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        url = clean_base or "https://dashscope.aliyuncs.com/compatible-mode/v1"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "kimi":
-        url = "https://api.moonshot.cn/v1"
+        url = clean_base or "https://api.moonshot.cn/v1"
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "custom":
-        url = base_url.rstrip('/') if base_url else ""
+        url = clean_base
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
     elif provider == "claude":
-        url = "https://api.anthropic.com/v1"
+        url = clean_base or "https://api.anthropic.com/v1"
         headers["x-api-key"] = api_key
         headers["anthropic-version"] = "2023-06-01"
         is_claude = True
     elif provider == "cloudflare":
         api_key = api_key or os.environ.get("CLOUDFLARE_API_TOKEN", "")
-        account_id = base_url or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+        account_id = clean_base or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
         url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run"
         headers["Authorization"] = f"Bearer {api_key}"
     else:
-        # Fallback para LM Studio
-        url = get_lm_studio_url()
+        # Fallback para LM Studio (aceita base_url customizada se configurada)
+        url = clean_base or get_lm_studio_url()
         provider = "lm_studio"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         
     return provider, url, headers, is_claude
+
+def test_llm_config_connection(
+    provider: str,
+    model: str = "",
+    api_key: str = "",
+    base_url: str = "",
+) -> Tuple[bool, str]:
+    """Testa conectividade com qualquer configuração de LLM (provedor, modelo, api_key, base_url)."""
+    llm_provider = (provider or "lm_studio").strip().lower()
+    active_model = (model or "").strip()
+    clean_base = (base_url or "").strip().rstrip("/")
+
+    if llm_provider == "lm_studio":
+        url = clean_base or get_lm_studio_url()
+        try:
+            res = httpx.get(f"{url}/v1/models", timeout=5.0)
+            if res.status_code == 200:
+                return True, f"LM Studio acessível em {url}."
+            return False, f"LM Studio retornou HTTP {res.status_code}."
+        except Exception as e:
+            return False, f"Falha ao conectar ao LM Studio ({url}): {e}"
+
+    prov, resolved_url, headers, is_claude = _resolve_provider_target(llm_provider, api_key, clean_base)
+    if prov == "custom" and not resolved_url:
+        return False, "Base URL é obrigatória para provedor customizado."
+    if prov == "cloudflare":
+        effective_key = api_key or os.environ.get("CLOUDFLARE_API_TOKEN", "")
+        account_id = clean_base or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+        if not account_id or not effective_key:
+            return False, "Account ID e API Token do Cloudflare são obrigatórios."
+        model_name = active_model or "@cf/qwen/qwen3-30b-a3b-fp8"
+        target_url = f"{resolved_url}/{model_name}"
+        payload = {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+    elif is_claude:
+        target_url = f"{resolved_url}/messages"
+        payload = {"model": active_model or "claude-3-5-sonnet-latest", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+    else:
+        default_models = {
+            "openai": "gpt-4o-mini",
+            "gemini": "gemini-2.5-flash",
+            "deepseek": "deepseek-chat",
+            "qwen": "qwen-plus",
+            "kimi": "moonshot-v1-8k",
+        }
+        target_url = f"{resolved_url}/chat/completions"
+        payload = {"model": active_model or default_models.get(prov, ""), "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+
+    try:
+        res = httpx.post(target_url, json=payload, headers=headers, timeout=8.0)
+        if res.status_code == 200:
+            return True, f"Conexão com {prov.upper()} ({payload.get('model') or active_model}) estabelecida com sucesso."
+        return False, f"Provedor {prov.upper()} retornou HTTP {res.status_code}: {res.text[:200]}"
+    except Exception as e:
+        return False, f"Erro de conexão com {prov.upper()}: {e}"
 
 def test_provider_connection(target: str = "primary") -> bool:
     """
@@ -209,63 +368,9 @@ def test_provider_connection(target: str = "primary") -> bool:
         active_model = db.get_setting("active_model", "")
         api_key = db.get_setting("provider_api_key", "")
         base_url = db.get_setting("provider_base_url", "")
-    
-    if llm_provider == "lm_studio":
-        url = get_lm_studio_url()
-        try:
-            res = httpx.get(f"{url}/v1/models", timeout=5.0)
-            return res.status_code == 200
-        except Exception:
-            return False
-            
-    headers = {"Content-Type": "application/json"}
-    if llm_provider == "openai":
-        url = "https://api.openai.com/v1/chat/completions"
-        headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model or "gpt-4o-mini", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "gemini":
-        url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-        headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model or "gemini-2.5-flash", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "deepseek":
-        url = "https://api.deepseek.com/v1/chat/completions"
-        headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model or "deepseek-chat", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "qwen":
-        url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-        headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model or "qwen-plus", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "kimi":
-        url = "https://api.moonshot.cn/v1/chat/completions"
-        headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model or "moonshot-v1-8k", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "custom":
-        if not base_url:
-            return False
-        url = f"{base_url.rstrip('/')}/chat/completions"
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"model": active_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "claude":
-        url = "https://api.anthropic.com/v1/messages"
-        headers["x-api-key"] = api_key
-        headers["anthropic-version"] = "2023-06-01"
-        payload = {"model": active_model or "claude-3-5-sonnet-latest", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-    elif llm_provider == "cloudflare":
-        api_key = api_key or os.environ.get("CLOUDFLARE_API_TOKEN", "")
-        account_id = base_url or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
-        if not account_id or not api_key:
-            return False
-        model_name = active_model or "@cf/qwen/qwen3-30b-a3b-fp8"
-        url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model_name}"
-        headers["Authorization"] = f"Bearer {api_key}"
-        payload = {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-        
-    try:
-        res = httpx.post(url, json=payload, headers=headers, timeout=5.0)
-        return res.status_code == 200
-    except Exception:
-        return False
+
+    ok, _ = test_llm_config_connection(llm_provider, active_model, api_key, base_url)
+    return ok
 
 def test_backup_provider_connection() -> bool:
     """Testa a conexão com o provedor de LLM configurado como backup."""
@@ -356,12 +461,36 @@ def _execute_single_provider(
 
     if stream:
         payload["stream"] = True
+        if not is_claude and prov != "cloudflare":
+            payload["stream_options"] = {"include_usage": True}
         
         def stream_generator():
             client = httpx.Client(timeout=LLM_TIMEOUT)
+            in_tokens: Optional[int] = None
+            out_tokens: Optional[int] = None
+            emitted_parts: List[str] = []
+            completed_ok = False
             try:
                 request = client.build_request("POST", target_url, json=payload, headers=headers)
                 response = client.send(request, stream=True)
+
+                # Fallback automático caso servidor OpenAI-compatible antigo rejeite stream_options
+                if response.status_code == 400 and "stream_options" in payload:
+                    try:
+                        err_body_400 = response.read().decode("utf-8", errors="ignore")
+                    except Exception:
+                        err_body_400 = ""
+                    if "stream_options" in err_body_400.lower():
+                        response.close()
+                        retry_payload = dict(payload)
+                        retry_payload.pop("stream_options", None)
+                        request = client.build_request("POST", target_url, json=retry_payload, headers=headers)
+                        response = client.send(request, stream=True)
+                    else:
+                        response.close()
+                        client.close()
+                        raise LLMProviderError(f"Provedor {prov} retornou status 400. Detalhes: {err_body_400}", status_code=400)
+
                 if response.status_code != 200:
                     try:
                         err_body = response.read().decode('utf-8', errors='ignore')
@@ -379,25 +508,55 @@ def _execute_single_provider(
                         try:
                             data = json.loads(data_str)
                             if is_claude:
-                                if data.get("type") == "content_block_delta":
+                                evt_type = data.get("type")
+                                if evt_type == "message_start":
+                                    u = (data.get("message") or {}).get("usage") or {}
+                                    if "input_tokens" in u:
+                                        in_tokens = int(u["input_tokens"])
+                                elif evt_type == "message_delta":
+                                    u = data.get("usage") or {}
+                                    if "output_tokens" in u:
+                                        out_tokens = int(u["output_tokens"])
+                                elif evt_type == "content_block_delta":
                                     content = data["delta"].get("text", "")
                                     if content:
-                                        yield clean_string(content)
+                                        cleaned = clean_string(content)
+                                        emitted_parts.append(cleaned)
+                                        yield cleaned
                             elif prov == "cloudflare":
+                                u = data.get("usage") or {}
+                                if isinstance(u, dict):
+                                    if "prompt_tokens" in u:
+                                        in_tokens = int(u["prompt_tokens"])
+                                    if "completion_tokens" in u:
+                                        out_tokens = int(u["completion_tokens"])
                                 c = ""
                                 if "response" in data and isinstance(data["response"], str) and data["response"]:
                                     c = data["response"]
                                 elif "choices" in data and len(data["choices"]) > 0:
                                     c = data["choices"][0].get("delta", {}).get("content", "")
                                 if c:
-                                    yield clean_string(c)
+                                    cleaned = clean_string(c)
+                                    emitted_parts.append(cleaned)
+                                    yield cleaned
                             else:
-                                content = data["choices"][0]["delta"].get("content", "")
-                                if content:
-                                    yield clean_string(content)
+                                u = data.get("usage")
+                                if isinstance(u, dict):
+                                    if u.get("prompt_tokens") is not None:
+                                        in_tokens = int(u["prompt_tokens"])
+                                    if u.get("completion_tokens") is not None:
+                                        out_tokens = int(u["completion_tokens"])
+                                choices = data.get("choices") or []
+                                if choices:
+                                    content = (choices[0].get("delta") or {}).get("content") or ""
+                                    if content:
+                                        cleaned = clean_string(content)
+                                        emitted_parts.append(cleaned)
+                                        yield cleaned
                         except Exception:
                             pass
                 response.close()
+                completed_ok = True
             except Exception as e:
                 client.close()
                 if isinstance(e, LLMProviderError):
@@ -405,6 +564,15 @@ def _execute_single_provider(
                 raise LLMProviderError(f"Falha na conexão com {prov}: {e}")
             finally:
                 client.close()
+                if completed_ok or emitted_parts:
+                    _record_usage_metrics(
+                        prov,
+                        model,
+                        payload_messages,
+                        "".join(emitted_parts),
+                        in_tokens,
+                        out_tokens,
+                    )
 
         return stream_generator()
     else:
@@ -413,11 +581,25 @@ def _execute_single_provider(
             res = httpx.post(target_url, json=payload, headers=headers, timeout=LLM_TIMEOUT)
             if res.status_code == 200:
                 data = res.json()
+                in_tokens: Optional[int] = None
+                out_tokens: Optional[int] = None
                 if is_claude:
                     raw_content = data["content"][0].get("text", "")
+                    u = data.get("usage") or {}
+                    if isinstance(u, dict):
+                        if u.get("input_tokens") is not None:
+                            in_tokens = int(u["input_tokens"])
+                        if u.get("output_tokens") is not None:
+                            out_tokens = int(u["output_tokens"])
                 elif prov == "cloudflare":
                     result = data.get("result", {})
                     if isinstance(result, dict):
+                        u = result.get("usage") or data.get("usage") or {}
+                        if isinstance(u, dict):
+                            if u.get("prompt_tokens") is not None:
+                                in_tokens = int(u["prompt_tokens"])
+                            if u.get("completion_tokens") is not None:
+                                out_tokens = int(u["completion_tokens"])
                         if "choices" in result and len(result["choices"]) > 0:
                             raw_content = result["choices"][0].get("message", {}).get("content", "")
                         elif "response" in result:
@@ -430,7 +612,15 @@ def _execute_single_provider(
                         raw_content = data.get("response", "")
                 else:
                     raw_content = data["choices"][0]["message"].get("content", "")
-                return clean_string(raw_content)
+                    u = data.get("usage") or {}
+                    if isinstance(u, dict):
+                        if u.get("prompt_tokens") is not None:
+                            in_tokens = int(u["prompt_tokens"])
+                        if u.get("completion_tokens") is not None:
+                            out_tokens = int(u["completion_tokens"])
+                cleaned_out = clean_string(raw_content)
+                _record_usage_metrics(prov, model, payload_messages, cleaned_out, in_tokens, out_tokens)
+                return cleaned_out
             try:
                 err_detail = res.json()
             except Exception:
@@ -441,6 +631,59 @@ def _execute_single_provider(
                 raise
             raise LLMProviderError(f"Falha na conexão com {prov}: {e}")
 
+def _resolve_active_llm_configs(requested_model: str):
+    """Resolve metadados (id, name, provider, model, api_key, base_url) para principal e backup."""
+    from meu_agente_cli import db
+    primary_provider = db.get_setting("llm_provider", "lm_studio")
+    primary_key = db.get_setting("provider_api_key", "")
+    primary_url = db.get_setting("provider_base_url", "")
+    primary_model = requested_model or db.get_setting("active_model", "google/gemma-4-31b-qat")
+    primary_id = None
+    primary_name = f"{primary_provider.upper()} ({primary_model})"
+
+    try:
+        p_entry = db.get_primary_llm_config()
+        if p_entry and p_entry["provider"] == primary_provider and (not requested_model or requested_model == p_entry["model"]):
+            primary_id = p_entry["id"]
+            primary_name = p_entry["name"]
+            primary_model = p_entry["model"]
+            primary_key = p_entry.get("api_key") or primary_key
+            primary_url = p_entry.get("base_url") or primary_url
+    except Exception:
+        pass
+
+    backup_cfg = db.get_backup_llm_config()
+    b_id = None
+    b_name = ""
+    try:
+        b_entry = db.get_backup_llm_config_entry()
+        if b_entry and backup_cfg.get("enabled") and b_entry["provider"] == backup_cfg.get("provider"):
+            b_id = b_entry["id"]
+            b_name = b_entry["name"]
+    except Exception:
+        pass
+
+    primary_meta = {
+        "llm_config_id": primary_id,
+        "llm_name": primary_name,
+        "provider": primary_provider,
+        "model": primary_model,
+        "api_key": primary_key,
+        "base_url": primary_url,
+        "is_failover": False,
+    }
+    backup_meta = {
+        "enabled": bool(backup_cfg.get("enabled") and backup_cfg.get("provider")),
+        "llm_config_id": b_id,
+        "llm_name": b_name or f"{(backup_cfg.get('provider') or '').upper()} ({backup_cfg.get('model') or 'default'})",
+        "provider": backup_cfg.get("provider") or "",
+        "model": backup_cfg.get("model") or "default",
+        "api_key": backup_cfg.get("api_key") or "",
+        "base_url": backup_cfg.get("base_url") or "",
+        "is_failover": True,
+    }
+    return primary_meta, backup_meta
+
 def chat_completion(
     model: str, 
     messages: List[Dict[str, str]], 
@@ -450,21 +693,22 @@ def chat_completion(
     Executa a chamada ao provedor de LLM configurado.
     Caso o provedor principal falhe e um LLM de backup esteja habilitado,
     emite aviso transparente e executa automaticamente no modelo alternativo.
+    Contabiliza tokens de entrada e saída em llm_token_usage.
     """
-    from meu_agente_cli import db
-    primary_provider = db.get_setting("llm_provider", "lm_studio")
-    primary_key = db.get_setting("provider_api_key", "")
-    primary_url = db.get_setting("provider_base_url", "")
-    primary_model = model or db.get_setting("active_model", "google/gemma-4-31b-qat")
+    primary_meta, backup_meta = _resolve_active_llm_configs(model)
+    primary_provider = primary_meta["provider"]
+    primary_model = primary_meta["model"]
+    primary_key = primary_meta["api_key"]
+    primary_url = primary_meta["base_url"]
     
     payload_messages = _prepare_payload_messages(messages)
     
     if stream:
         def stream_failover_wrapper():
-            backup_cfg = db.get_backup_llm_config()
-            has_backup = backup_cfg.get("enabled") and bool(backup_cfg.get("provider"))
+            has_backup = backup_meta["enabled"]
             
             # Tenta executar no provedor principal
+            meta_tok = _current_call_meta_var.set(primary_meta)
             try:
                 primary_gen = _execute_single_provider(
                     primary_provider, primary_model, primary_key, primary_url, payload_messages, stream=True
@@ -482,10 +726,10 @@ def chat_completion(
                     return
                 
                 # Failover acionado
-                b_prov = backup_cfg["provider"]
-                b_mod = backup_cfg["model"] or "default"
-                b_key = backup_cfg["api_key"]
-                b_url = backup_cfg["base_url"]
+                b_prov = backup_meta["provider"]
+                b_mod = backup_meta["model"]
+                b_key = backup_meta["api_key"]
+                b_url = backup_meta["base_url"]
                 notify_failover(primary_provider, primary_model, b_prov, b_mod, err_reason)
                 
                 # Avisa o usuário de forma visível
@@ -493,6 +737,7 @@ def chat_completion(
                 yield clean_string(banner)
                 
                 # Executa no backup
+                b_tok = _current_call_meta_var.set(backup_meta)
                 try:
                     backup_gen = _execute_single_provider(
                         b_prov, b_mod, b_key, b_url, payload_messages, stream=True
@@ -501,12 +746,16 @@ def chat_completion(
                         yield chunk
                 except Exception as err_backup:
                     yield clean_string(f"\n[ERROR: Falha também no LLM de Backup ({b_prov}): {err_backup}]")
+                finally:
+                    _current_call_meta_var.reset(b_tok)
+            finally:
+                _current_call_meta_var.reset(meta_tok)
 
         return stream_failover_wrapper()
     else:
-        backup_cfg = db.get_backup_llm_config()
-        has_backup = backup_cfg.get("enabled") and bool(backup_cfg.get("provider"))
+        has_backup = backup_meta["enabled"]
         
+        meta_tok = _current_call_meta_var.set(primary_meta)
         try:
             return _execute_single_provider(
                 primary_provider, primary_model, primary_key, primary_url, payload_messages, stream=False
@@ -516,13 +765,14 @@ def chat_completion(
             if not has_backup:
                 return clean_string(f"Erro ao chamar LLM ({primary_provider}): {err_reason}")
                 
-            b_prov = backup_cfg["provider"]
-            b_mod = backup_cfg["model"] or "default"
-            b_key = backup_cfg["api_key"]
-            b_url = backup_cfg["base_url"]
+            b_prov = backup_meta["provider"]
+            b_mod = backup_meta["model"]
+            b_key = backup_meta["api_key"]
+            b_url = backup_meta["base_url"]
             notify_failover(primary_provider, primary_model, b_prov, b_mod, err_reason)
             
             banner = f"⚠️ [AVISO: LLM Principal ({primary_provider.upper()} - {primary_model}) falhou: {err_reason}. Alternando para LLM de Backup: {b_prov.upper()} - {b_mod}...]\n\n"
+            b_tok = _current_call_meta_var.set(backup_meta)
             try:
                 res_backup = _execute_single_provider(
                     b_prov, b_mod, b_key, b_url, payload_messages, stream=False
@@ -530,6 +780,10 @@ def chat_completion(
                 return banner + res_backup
             except Exception as err_backup:
                 return clean_string(f"Falha tanto no LLM Principal ({primary_provider}: {err_reason}) quanto no Backup ({b_prov}: {err_backup})")
+            finally:
+                _current_call_meta_var.reset(b_tok)
+        finally:
+            _current_call_meta_var.reset(meta_tok)
 
 
 def extract_json_object(text: str) -> Optional[str]:

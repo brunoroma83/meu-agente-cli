@@ -158,6 +158,7 @@ class AgentRunner:
         save_history: bool = True,
         max_turns: int = 10,
         failover_callback: Optional[Callable] = None,
+        source: str = "chat",
     ):
         self.console = console or Console(color_system=None, force_terminal=False)
         self.allow_interactive = allow_interactive
@@ -166,6 +167,7 @@ class AgentRunner:
         self.save_history = save_history
         self.max_turns = max_turns
         self.failover_callback = failover_callback
+        self.source = source
 
     def _build_messages(self, user_input: Any) -> List[Dict[str, Any]]:
         messages: List[Dict[str, Any]] = []
@@ -234,6 +236,14 @@ class AgentRunner:
         (status, token, tool_start, tool_end, failover, response, error, done).
         """
         failover_events: List[Dict[str, Any]] = []
+        turn_usage_totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "is_estimated": False}
+
+        def _on_usage(u: Dict[str, Any]):
+            turn_usage_totals["input_tokens"] += int(u.get("input_tokens") or 0)
+            turn_usage_totals["output_tokens"] += int(u.get("output_tokens") or 0)
+            turn_usage_totals["total_tokens"] += int(u.get("total_tokens") or 0)
+            if u.get("is_estimated"):
+                turn_usage_totals["is_estimated"] = True
 
         def _on_failover(p_prov, p_mod, b_prov, b_mod, reason):
             evt = {
@@ -251,6 +261,7 @@ class AgentRunner:
                     pass
 
         cb_token = llm.set_failover_callback(_on_failover)
+        usage_tokens = llm.set_usage_context(source=self.source, callback=_on_usage)
         try:
             model = db.get_setting("active_model", "google/gemma-4-31b-qat")
             messages = self._build_messages(user_input)
@@ -312,6 +323,8 @@ class AgentRunner:
                 if not is_tool and not tool_call:
                     self._persist_turn(user_input, response_text)
                     yield {"type": "response", "content": response_text, "streamed": streamed_text}
+                    if turn_usage_totals["total_tokens"] > 0:
+                        yield {"type": "usage", **turn_usage_totals}
                     yield {"type": "done"}
                     return
 
@@ -319,6 +332,8 @@ class AgentRunner:
                     # Parecia ferramenta, mas não era JSON válido: entrega como texto
                     self._persist_turn(user_input, response_text)
                     yield {"type": "response", "content": response_text, "streamed": False}
+                    if turn_usage_totals["total_tokens"] > 0:
+                        yield {"type": "usage", **turn_usage_totals}
                     yield {"type": "done"}
                     return
 
@@ -352,11 +367,13 @@ class AgentRunner:
                 yield {"type": "error", "content": "Erro: Limite de iterações excedido pelo agente (loop de ferramentas)."}
             yield {"type": "done"}
         finally:
+            llm.reset_usage_context(usage_tokens)
             llm.reset_failover_callback(cb_token)
 
     def run_sync(self, user_input: Any) -> str:
         """Executa o turno de forma síncrona (não-streaming), ideal para Telegram e Scheduler."""
         cb_token = llm.set_failover_callback(self.failover_callback) if self.failover_callback else None
+        usage_tokens = llm.set_usage_context(source=self.source)
         try:
             model = db.get_setting("active_model", "google/gemma-4-31b-qat")
             messages = self._build_messages(user_input)
@@ -396,6 +413,7 @@ class AgentRunner:
 
             return "Erro: O agente excedeu o limite de pensamentos (loop de ferramentas)."
         finally:
+            llm.reset_usage_context(usage_tokens)
             if cb_token is not None:
                 llm.reset_failover_callback(cb_token)
 
@@ -405,6 +423,7 @@ def process_agent_turn_events(
     use_sys_prompt: bool = True,
     use_history: bool = True,
     max_turns: int = 10,
+    source: str = "web",
 ) -> Generator[Dict[str, Any], None, None]:
     """Atalho para streaming de eventos estruturados (usado pela rota SSE da API Web)."""
     runner = AgentRunner(
@@ -413,6 +432,7 @@ def process_agent_turn_events(
         use_history=use_history,
         save_history=True,
         max_turns=max_turns,
+        source=source,
     )
     yield from runner.run_stream(user_input)
 
@@ -438,6 +458,7 @@ def process_agent_turn(user_input: str, console: Console) -> None:
         save_history=True,
         max_turns=5,
         failover_callback=on_failover,
+        source="cli",
     )
 
     live_display: Optional[Live] = None
@@ -560,7 +581,7 @@ def execute_tool_by_name(tool_name: str, args: dict, console: Console, allow_int
     except Exception as e:
         return f"Erro na execução da ferramenta '{tool_name}': {str(e)}"
 
-def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_history: bool = True) -> str:
+def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_history: bool = True, source: str = "telegram") -> str:
     """
     Executa um turno completo de pensamento do agente de forma silenciosa.
     Ideal para integrações como Telegram, onde não queremos poluir o console do sistema.
@@ -571,6 +592,7 @@ def process_agent_turn_silent(user_input: Any, use_sys_prompt: bool = True, use_
         use_history=use_history,
         save_history=True,
         max_turns=10,
+        source=source,
     )
     return runner.run_sync(user_input)
 
@@ -622,8 +644,12 @@ def run_silent_memory_extraction(user_name: str) -> None:
             {"role": "user", "content": user_prompt}
         ]
         
-        # Chamada síncrona com o LLM
-        response = llm.chat_completion(model, messages, stream=False)
+        # Chamada síncrona com o LLM (tagueada como 'memory')
+        usage_tokens = llm.set_usage_context(source="memory")
+        try:
+            response = llm.chat_completion(model, messages, stream=False)
+        finally:
+            llm.reset_usage_context(usage_tokens)
         
         # Tenta parsear a resposta do LLM
         response_clean = response.strip()

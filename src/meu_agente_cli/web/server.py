@@ -179,6 +179,28 @@ def _sanitize_mcp_server_for_api(server: Dict[str, Any]) -> Dict[str, Any]:
     safe["has_api_key"] = bool(raw_key and str(raw_key).strip())
     return safe
 
+def _validate_optional_llm_base_url(provider: str, base_url: Optional[str]) -> str:
+    """Valida base_url opcional de LLMs (exceto cloudflare onde base_url guarda Account ID)."""
+    clean = (base_url or "").strip()
+    if not clean:
+        return ""
+    if (provider or "").strip().lower() == "cloudflare":
+        if any(c in clean for c in ("\r", "\n", "\x00", " ", "/")):
+            raise HTTPException(status_code=400, detail="Account ID do Cloudflare inválido.")
+        return clean
+    return validate_mcp_url(clean)
+
+def _sanitize_llm_config_for_api(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove api_key em texto puro e formata datas antes de expor configuração LLM na API."""
+    safe = dict(cfg)
+    raw_key = safe.pop("api_key", None)
+    safe["has_api_key"] = bool(raw_key and str(raw_key).strip())
+    for dt_col in ("created_at", "updated_at"):
+        val = safe.get(dt_col)
+        if hasattr(val, "strftime"):
+            safe[dt_col] = val.strftime("%d/%m/%Y %H:%M")
+    return safe
+
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
     """Inicializa banco de dados e logs no ciclo de vida da aplicação."""
@@ -247,6 +269,29 @@ class CronJobRequest(BaseModel):
 
 class AgentActivateRequest(BaseModel):
     slug: str
+
+class LLMConfigCreateRequest(BaseModel):
+    name: str
+    provider: str
+    model: str
+    api_key: Optional[str] = ""
+    base_url: Optional[str] = ""
+    is_active: bool = True
+    is_primary: bool = False
+    is_backup: bool = False
+
+class LLMConfigUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    is_active: Optional[bool] = None
+    is_primary: Optional[bool] = None
+    is_backup: Optional[bool] = None
+
+class LLMBackupToggleRequest(BaseModel):
+    enabled: Optional[bool] = None
 
 # =====================================================================
 # APIS DE AUTENTICAÇÃO
@@ -323,6 +368,11 @@ async def get_system_status(_auth: str = Depends(require_auth)):
         except Exception:
             llm_connected = False
             
+        try:
+            today_usage = db.get_llm_token_usage_summary("today").get("totals", {})
+        except Exception:
+            today_usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
         return {
             "gateway_status": "Running",
             "active_agent": {
@@ -338,13 +388,14 @@ async def get_system_status(_auth: str = Depends(require_auth)):
                 "provider": backup_cfg.get("provider") or "",
                 "model": backup_cfg.get("model") or "",
             },
+            "today_tokens": today_usage,
             "safe_mode": security.is_safe_mode(),
             "history_limit": history_limit,
             "telegram_configured": bool(app_config.get_telegram_bot_token()),
             "auth_required": not _is_auth_disabled(),
             "total_messages": len(history),
             "workspace": "/app",
-            "version": "v2.1.0"
+            "version": "v2.2.0"
         }
     except Exception as e:
         logger.exception("Erro ao obter status do sistema")
@@ -451,7 +502,7 @@ async def send_chat_message(req: ChatRequest, _auth: str = Depends(require_auth)
     msg = req.message.strip()
     try:
         # Executa em thread pool para não bloquear o event loop do FastAPI
-        response = await asyncio.to_thread(agent.process_agent_turn_silent, msg)
+        response = await asyncio.to_thread(agent.process_agent_turn_silent, msg, True, True, "web")
         return {
             "success": True,
             "response": response,
@@ -844,6 +895,204 @@ async def activate_agent(req: AgentActivateRequest, _auth: str = Depends(require
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+# =====================================================================
+# APIS DE GERENCIAMENTO DE LLMs & CONSUMO DE TOKENS
+# =====================================================================
+
+@app.get("/api/llms")
+async def get_llm_configs_api(only_active: bool = Query(False), _auth: str = Depends(require_auth)):
+    """Lista todas as configurações de LLM cadastradas (sem expor api_key) + consumo acumulado."""
+    try:
+        configs = db.list_llm_configs(only_active=only_active)
+        usage_all = db.get_llm_token_usage_summary("all")
+        usage_by_id = {
+            row["llm_config_id"]: row
+            for row in usage_all.get("by_llm", [])
+            if row.get("llm_config_id") is not None
+        }
+        items = []
+        for cfg in configs:
+            safe = _sanitize_llm_config_for_api(cfg)
+            u = usage_by_id.get(cfg["id"])
+            safe["usage"] = {
+                "requests": u["requests"] if u else 0,
+                "input_tokens": u["input_tokens"] if u else 0,
+                "output_tokens": u["output_tokens"] if u else 0,
+                "total_tokens": u["total_tokens"] if u else 0,
+            }
+            items.append(safe)
+        return {
+            "llms": items,
+            "active_count": sum(1 for c in items if c.get("is_active")),
+            "total": len(items),
+        }
+    except Exception as e:
+        logger.error(f"Erro ao listar configurações de LLM: {e}")
+        return {"llms": [], "active_count": 0, "total": 0, "error": str(e)}
+
+@app.post("/api/llms")
+async def create_llm_config_api(req: LLMConfigCreateRequest, _auth: str = Depends(require_auth)):
+    """Cadastra um novo modelo/provedor de LLM."""
+    base_url_clean = _validate_optional_llm_base_url(req.provider, req.base_url)
+    created, err = db.create_llm_config(
+        name=req.name,
+        provider=req.provider,
+        model=req.model,
+        api_key=req.api_key or "",
+        base_url=base_url_clean,
+        is_active=req.is_active,
+        is_primary=req.is_primary,
+        is_backup=req.is_backup,
+    )
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {
+        "success": True,
+        "message": f"LLM '{created['name']}' cadastrado com sucesso!",
+        "llm": _sanitize_llm_config_for_api(created),
+    }
+
+@app.get("/api/llms/usage")
+async def get_llm_usage_api(
+    period: str = Query("all", pattern="^(today|7d|30d|all)$"),
+    limit: int = Query(30, ge=1, le=200),
+    llm_config_id: Optional[int] = Query(None),
+    _auth: str = Depends(require_auth),
+):
+    """Retorna totais de tokens (entrada, saída e total) consolidados por LLM e histórico recente."""
+    try:
+        summary = db.get_llm_token_usage_summary(period=period)
+        recent = db.list_recent_token_usage(limit=limit, llm_config_id=llm_config_id, period=period)
+        return {
+            "period": period,
+            "totals": summary.get("totals", {}),
+            "by_llm": summary.get("by_llm", []),
+            "recent": recent,
+        }
+    except Exception as e:
+        logger.error(f"Erro ao consultar consumo de tokens: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/api/llms/usage")
+async def clear_llm_usage_api(
+    llm_config_id: Optional[int] = Query(None),
+    _auth: str = Depends(require_auth),
+):
+    """Limpa registros de consumo de tokens (global ou de um LLM específico)."""
+    deleted = db.clear_llm_token_usage(llm_config_id=llm_config_id)
+    return {
+        "success": True,
+        "deleted": deleted,
+        "message": f"{deleted} registro(s) de consumo de tokens removidos.",
+    }
+
+@app.put("/api/llms/{llm_id}")
+async def update_llm_config_api(llm_id: int, req: LLMConfigUpdateRequest, _auth: str = Depends(require_auth)):
+    """Atualiza uma configuração de LLM (mantém api_key existente se omitida ou vazia)."""
+    existing = db.get_llm_config(llm_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"LLM #{llm_id} não encontrado.")
+
+    target_prov = req.provider if req.provider is not None else existing["provider"]
+    base_url_clean = _validate_optional_llm_base_url(target_prov, req.base_url) if req.base_url is not None else None
+
+    updated, err = db.update_llm_config(
+        config_id=llm_id,
+        name=req.name,
+        provider=req.provider,
+        model=req.model,
+        api_key=req.api_key,
+        base_url=base_url_clean,
+        is_active=req.is_active,
+        is_primary=req.is_primary,
+        is_backup=req.is_backup,
+    )
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {
+        "success": True,
+        "message": f"LLM '{updated['name']}' atualizado com sucesso!",
+        "llm": _sanitize_llm_config_for_api(updated),
+    }
+
+@app.patch("/api/llms/{llm_id}/toggle")
+async def toggle_llm_config_api(llm_id: int, _auth: str = Depends(require_auth)):
+    """Ativa ou desativa um modelo LLM (impede desativar o LLM Principal atual)."""
+    updated, err = db.toggle_llm_config(llm_id)
+    if err:
+        status_code = 404 if "não encontrada" in err else 400
+        raise HTTPException(status_code=status_code, detail=err)
+    label = "ativado" if updated["is_active"] else "desativado"
+    return {
+        "success": True,
+        "is_active": updated["is_active"],
+        "message": f"LLM '{updated['name']}' {label} com sucesso.",
+        "llm": _sanitize_llm_config_for_api(updated),
+    }
+
+@app.post("/api/llms/{llm_id}/activate")
+async def activate_llm_config_api(llm_id: int, _auth: str = Depends(require_auth)):
+    """Define o LLM selecionado como Principal (requer que esteja ativo)."""
+    updated, err = db.set_primary_llm_config(llm_id)
+    if err:
+        status_code = 404 if "não encontrada" in err else 400
+        raise HTTPException(status_code=status_code, detail=err)
+    return {
+        "success": True,
+        "message": f"LLM Principal alterado para '{updated['name']}' ({updated['provider'].upper()} · {updated['model']}).",
+        "llm": _sanitize_llm_config_for_api(updated),
+    }
+
+@app.post("/api/llms/{llm_id}/set-backup")
+async def set_backup_llm_config_api(
+    llm_id: int,
+    req: Optional[LLMBackupToggleRequest] = None,
+    _auth: str = Depends(require_auth),
+):
+    """Define ou remove o LLM selecionado como Backup de Failover."""
+    enabled = req.enabled if req is not None else None
+    updated, err = db.set_backup_llm_config_entry(llm_id, enabled=enabled)
+    if err:
+        status_code = 404 if "não encontrada" in err else 400
+        raise HTTPException(status_code=status_code, detail=err)
+    msg = (
+        f"LLM '{updated['name']}' definido como Backup de Failover."
+        if updated["is_backup"]
+        else f"LLM '{updated['name']}' removido como Backup de Failover."
+    )
+    return {
+        "success": True,
+        "is_backup": updated["is_backup"],
+        "message": msg,
+        "llm": _sanitize_llm_config_for_api(updated),
+    }
+
+@app.post("/api/llms/{llm_id}/test")
+async def test_llm_config_api(llm_id: int, _auth: str = Depends(require_auth)):
+    """Testa conectividade com um LLM salvo usando suas credenciais armazenadas no backend."""
+    cfg = db.get_llm_config(llm_id)
+    if not cfg:
+        raise HTTPException(status_code=404, detail=f"LLM #{llm_id} não encontrado.")
+    if cfg.get("base_url"):
+        _validate_optional_llm_base_url(cfg["provider"], cfg["base_url"])
+    ok, msg = await asyncio.to_thread(
+        llm.test_llm_config_connection,
+        cfg["provider"],
+        cfg["model"],
+        cfg.get("api_key", ""),
+        cfg.get("base_url", ""),
+    )
+    return {"success": ok, "message": msg}
+
+@app.delete("/api/llms/{llm_id}")
+async def delete_llm_config_api(llm_id: int, _auth: str = Depends(require_auth)):
+    """Exclui uma configuração de LLM (bloqueado se for o Principal atual)."""
+    deleted, err = db.delete_llm_config(llm_id)
+    if err:
+        status_code = 404 if "não encontrada" in err else 400
+        raise HTTPException(status_code=status_code, detail=err)
+    return {"success": deleted, "message": f"LLM #{llm_id} removido com sucesso."}
 
 # =====================================================================
 # APIS DE LOGS DO SISTEMA

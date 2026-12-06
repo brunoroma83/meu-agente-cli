@@ -25,30 +25,34 @@ def _run_subagent_loop_sync(task_prompt: str) -> str:
     log_output = [f"--- Início da execução do subagente ({db.now_brt().strftime('%Y-%m-%d %H:%M:%S')} BRT) ---"]
     log_output.append(f"Prompt da Tarefa: {task_prompt}")
 
-    for iteration in range(5):
-        response = llm.chat_completion(model, messages, stream=False)
-        log_output.append(f"[LLM Pensamento {iteration + 1}]: {response}")
+    usage_tokens = llm.set_usage_context(source="cron")
+    try:
+        for iteration in range(5):
+            response = llm.chat_completion(model, messages, stream=False)
+            log_output.append(f"[LLM Pensamento {iteration + 1}]: {response}")
 
-        tool_call = llm.parse_tool_call(response)
-        if not tool_call:
-            log_output.append(f"[Resposta Final do Subagente]: {response}")
-            break
+            tool_call = llm.parse_tool_call(response)
+            if not tool_call:
+                log_output.append(f"[Resposta Final do Subagente]: {response}")
+                break
 
-        tool_name = tool_call.get("tool")
-        args = tool_call.get("args", {})
-        log_output.append(f"[Executando Ferramenta]: {tool_name} com args {args}")
+            tool_name = tool_call.get("tool")
+            args = tool_call.get("args", {})
+            log_output.append(f"[Executando Ferramenta]: {tool_name} com args {args}")
 
-        try:
-            from meu_agente_cli.agent import execute_tool_by_name
-            from rich.console import Console
-            dummy_console = Console(color_system=None, force_terminal=False)
-            result = execute_tool_by_name(tool_name, args, dummy_console, allow_interactive=False)
-        except Exception as e:
-            result = f"Erro na execução da ferramenta '{tool_name}': {str(e)}"
+            try:
+                from meu_agente_cli.agent import execute_tool_by_name
+                from rich.console import Console
+                dummy_console = Console(color_system=None, force_terminal=False)
+                result = execute_tool_by_name(tool_name, args, dummy_console, allow_interactive=False)
+            except Exception as e:
+                result = f"Erro na execução da ferramenta '{tool_name}': {str(e)}"
 
-        log_output.append(f"[Resultado da Ferramenta]: {result}")
-        messages.append({"role": "assistant", "content": response})
-        messages.append({"role": "user", "content": f"Resultado da ferramenta {tool_name}: {result}"})
+            log_output.append(f"[Resultado da Ferramenta]: {result}")
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content": f"Resultado da ferramenta {tool_name}: {result}"})
+    finally:
+        llm.reset_usage_context(usage_tokens)
 
     log_output.append(f"--- Fim da execução ({db.now_brt().strftime('%Y-%m-%d %H:%M:%S')} BRT) ---")
     return "\n".join(log_output)

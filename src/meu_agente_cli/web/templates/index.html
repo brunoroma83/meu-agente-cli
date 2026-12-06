@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BROMA Agent — Terminal</title>
-  <link rel="stylesheet" href="/static/css/terminal.css?v=2.1.1">
+  <link rel="stylesheet" href="/static/css/terminal.css?v=2.2.0">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
 </head>
 <body class="theme-broma-teal">
@@ -40,9 +40,13 @@
           <span class="nav-icon">📁</span>
           <span class="nav-label">FILES & MEMORY</span>
         </button>
+        <button class="nav-item" data-view="llms">
+          <span class="nav-icon">🧠</span>
+          <span class="nav-label">LLMs &amp; TOKENS</span>
+        </button>
         <button class="nav-item" data-view="agents">
           <span class="nav-icon">🤖</span>
-          <span class="nav-label">MODELS & AGENTS</span>
+          <span class="nav-label">AGENTS</span>
         </button>
         <button class="nav-item" data-view="logs">
           <span class="nav-icon">📜</span>
@@ -101,7 +105,7 @@
             <button id="btn-logout" class="icon-btn-small" title="Sair / Encerrar sessão" style="background:none;border:none;color:inherit;cursor:pointer;">↪</button>
           </div>
           <div class="meta-credit">
-            <span>v2.1.0</span>
+            <span>v2.2.0</span>
             <span>BROMA / CLI</span>
           </div>
         </div>
@@ -339,6 +343,177 @@
         </div>
       </section>
 
+      <!-- VIEW: LLMs & CONTROLE DE TOKENS -->
+      <section id="view-llms" class="view-panel">
+        <div class="view-container">
+          <div class="view-header-row">
+            <h2>🧠 Configuração de LLMs &amp; Consumo de Tokens</h2>
+            <p>Cadastre múltiplos provedores (Gemini, Qwen, LM Studio, OpenAI, Claude, DeepSeek, Kimi, Cloudflare ou Custom), ative/desative modelos e monitore o consumo de tokens de entrada e saída.</p>
+          </div>
+
+          <!-- CADASTRO / EDIÇÃO DE LLM -->
+          <div class="terminal-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+              <h3 id="llm-form-title" style="margin:0;">Adicionar Novo LLM</h3>
+              <button type="button" id="btn-llm-cancel-edit" class="terminal-btn-ghost" style="display:none;">Cancelar Edição ✖</button>
+            </div>
+            <div id="llm-feedback" class="form-feedback" style="display:none;"></div>
+            <form id="form-llm-config">
+              <input type="hidden" id="llm-edit-id" value="">
+              <div class="grid-2col">
+                <div class="form-group">
+                  <label for="llm-name">Nome da Configuração:</label>
+                  <input type="text" id="llm-name" class="terminal-input" placeholder="ex: Gemini 2.5 Flash, Qwen Plus, LM Studio Local" required autocomplete="off">
+                </div>
+                <div class="form-group">
+                  <label for="llm-provider">Provedor:</label>
+                  <select id="llm-provider" class="terminal-select">
+                    <option value="lm_studio">LM Studio (Local)</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="qwen">Alibaba Qwen</option>
+                    <option value="claude">Anthropic Claude</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="kimi">Moonshot Kimi</option>
+                    <option value="cloudflare">Cloudflare Workers AI</option>
+                    <option value="custom">Personalizado (OpenAI-Compatible)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid-2col">
+                <div class="form-group">
+                  <label for="llm-model">Modelo:</label>
+                  <input type="text" id="llm-model" class="terminal-input" list="llm-model-suggestions" placeholder="ex: gemini-2.5-flash ou google/gemma-4-31b-qat" required autocomplete="off">
+                  <datalist id="llm-model-suggestions"></datalist>
+                </div>
+                <div class="form-group">
+                  <label for="llm-api-key">Chave API / Token:</label>
+                  <input type="password" id="llm-api-key" class="terminal-input" placeholder="Opcional para LM Studio (na edição, deixe vazio para manter)" autocomplete="new-password">
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label id="llm-base-url-label" for="llm-base-url">Base URL (Opcional):</label>
+                <input type="text" id="llm-base-url" class="terminal-input" placeholder="Deixe vazio para usar o endpoint padrão do provedor" autocomplete="off">
+              </div>
+
+              <div class="checkbox-row">
+                <label><input type="checkbox" id="llm-is-active" checked> Ativo (disponível para uso)</label>
+                <label><input type="checkbox" id="llm-is-primary"> Definir como Principal ⭐</label>
+                <label><input type="checkbox" id="llm-is-backup"> Definir como Backup de Failover 🛡️</label>
+              </div>
+
+              <div style="display:flex; gap:8px; margin-top:14px; flex-wrap:wrap;">
+                <button type="submit" id="btn-save-llm" class="terminal-btn primary">Salvar LLM 💾</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- LISTA DE LLMs CONFIGURADOS -->
+          <div class="terminal-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+              <h3 style="margin:0;">LLMs Configurados no Sistema</h3>
+              <button id="btn-refresh-llms" class="terminal-btn-small" type="button">Atualizar 🔄</button>
+            </div>
+            <div class="table-responsive">
+              <table class="terminal-table" id="table-llms">
+                <thead>
+                  <tr>
+                    <th>Nome</th>
+                    <th>Provedor / Modelo</th>
+                    <th>Base URL</th>
+                    <th>API Key</th>
+                    <th>Papel / Status</th>
+                    <th>Tokens (Total)</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-llms">
+                  <tr><td colspan="7" class="text-center">Carregando LLMs...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- PAINEL DE CONSUMO DE TOKENS -->
+          <div class="terminal-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+              <h3 style="margin:0;">📊 Controle de Consumo de Tokens</h3>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <select id="select-usage-period" class="terminal-select-compact" style="width:auto;">
+                  <option value="today">Hoje</option>
+                  <option value="7d">Últimos 7 dias</option>
+                  <option value="30d">Últimos 30 dias</option>
+                  <option value="all" selected>Todo o período</option>
+                </select>
+                <button id="btn-refresh-usage" class="terminal-btn-small" type="button">Atualizar 🔄</button>
+                <button id="btn-clear-usage" class="btn-delete-small" type="button" title="Limpar histórico de tokens">Zerar Contadores 🗑️</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <span class="kpi-label">Tokens de Entrada</span>
+                <span class="kpi-value" id="kpi-input-tokens">0</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Tokens de Saída</span>
+                <span class="kpi-value green" id="kpi-output-tokens">0</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Total de Tokens</span>
+                <span class="kpi-value" id="kpi-total-tokens">0</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Chamadas Registradas</span>
+                <span class="kpi-value" id="kpi-total-requests">0</span>
+              </div>
+            </div>
+
+            <h4 style="margin:12px 0 8px 0; font-size:12px; color:var(--text-muted); text-transform:uppercase;">Consumo Consolidado por LLM</h4>
+            <div class="table-responsive" style="margin-bottom:18px;">
+              <table class="terminal-table">
+                <thead>
+                  <tr>
+                    <th>LLM</th>
+                    <th>Provedor / Modelo</th>
+                    <th>Chamadas</th>
+                    <th>Entrada</th>
+                    <th>Saída</th>
+                    <th>Total / Participação</th>
+                    <th>Último Uso</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-llm-usage">
+                  <tr><td colspan="7" class="text-center" style="color:var(--text-muted);">Nenhum consumo registrado ainda.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h4 style="margin:12px 0 8px 0; font-size:12px; color:var(--text-muted); text-transform:uppercase;">Últimas Chamadas</h4>
+            <div class="table-responsive">
+              <table class="terminal-table">
+                <thead>
+                  <tr>
+                    <th>Data/Hora</th>
+                    <th>LLM</th>
+                    <th>Origem</th>
+                    <th>Entrada</th>
+                    <th>Saída</th>
+                    <th>Total</th>
+                    <th>Tags</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-llm-usage-recent">
+                  <tr><td colspan="7" class="text-center" style="color:var(--text-muted);">Sem chamadas registradas.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- VIEW: AGENTES ESPECIALISTAS (AGENT HUB) -->
       <section id="view-agents" class="view-panel">
         <div class="view-container">
@@ -540,11 +715,21 @@ Console CLI &amp; Telegram:
     <!-- ================================================================= -->
     <aside class="sidebar-right">
       <div class="model-section">
-        <div class="section-title">MODEL</div>
+        <div class="section-header-row">
+          <span class="section-title">MODEL</span>
+          <button id="btn-open-llms-view" class="icon-btn-small" title="Gerenciar LLMs e Tokens">⚙</button>
+        </div>
         <div class="model-picker-card">
           <div class="model-info">
             <span class="model-name" id="sidebar-model-name">gemma-4-31b-qat</span>
             <span class="model-badge-live">Live</span>
+          </div>
+          <select id="select-quick-llm" class="terminal-select-compact" style="margin-top:8px;" title="Trocar LLM Principal rapidamente">
+            <option value="">Carregando LLMs...</option>
+          </select>
+          <div class="sidebar-tokens-meta">
+            <span>Tokens hoje:</span>
+            <strong id="sidebar-tokens-today" style="color:var(--amber-bright);">0</strong>
           </div>
         </div>
       </div>
@@ -593,6 +778,6 @@ Console CLI &amp; Telegram:
     </div>
   </div>
 
-  <script src="/static/js/terminal.js?v=2.1.1"></script>
+  <script src="/static/js/terminal.js?v=2.2.0"></script>
 </body>
 </html>

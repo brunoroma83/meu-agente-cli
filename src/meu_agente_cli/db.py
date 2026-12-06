@@ -458,6 +458,43 @@ def init_database() -> bool:
                     executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+
+            # 14. Tabela de Configurações de Múltiplos LLMs
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS llm_configs (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(100) UNIQUE NOT NULL,
+                    provider VARCHAR(30) NOT NULL,
+                    model VARCHAR(150) NOT NULL,
+                    api_key TEXT DEFAULT '',
+                    base_url TEXT DEFAULT '',
+                    is_active BOOLEAN DEFAULT TRUE,
+                    is_primary BOOLEAN DEFAULT FALSE,
+                    is_backup BOOLEAN DEFAULT FALSE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            # 15. Tabela de Controle de Consumo de Tokens por LLM
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS llm_token_usage (
+                    id SERIAL PRIMARY KEY,
+                    llm_config_id INT REFERENCES llm_configs(id) ON DELETE SET NULL,
+                    llm_name VARCHAR(100) NOT NULL,
+                    provider VARCHAR(30) NOT NULL,
+                    model VARCHAR(150) NOT NULL,
+                    input_tokens INT NOT NULL DEFAULT 0,
+                    output_tokens INT NOT NULL DEFAULT 0,
+                    total_tokens INT NOT NULL DEFAULT 0,
+                    is_estimated BOOLEAN NOT NULL DEFAULT FALSE,
+                    source VARCHAR(30) NOT NULL DEFAULT 'chat',
+                    is_failover BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_llm_token_usage_created_at ON llm_token_usage (created_at DESC)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_llm_token_usage_config_created ON llm_token_usage (llm_config_id, created_at DESC)")
             
             # Migrations para bases de dados existentes
             cur.execute("ALTER TABLE user_notes ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE")
@@ -475,6 +512,12 @@ def init_database() -> bool:
             seed_default_agents()
         except Exception as _agent_ex:
             logging.warning("Não foi possível verificar/criar agentes padrão: %s", _agent_ex)
+
+        # Garante seed inicial de llm_configs a partir das settings existentes
+        try:
+            seed_llm_configs_from_settings()
+        except Exception as _llm_seed_ex:
+            logging.warning("Não foi possível migrar configurações iniciais de LLM: %s", _llm_seed_ex)
 
         logging.info("Banco de dados inicializado com sucesso!")
         print("[SUCCESS] Banco de dados inicializado com sucesso!")
@@ -999,6 +1042,8 @@ def generate_sql_dump() -> str:
         "audio_transcriptions",
         "cron_job_logs",       # FK para cron_jobs
         "cron_jobs",
+        "llm_token_usage",     # FK para llm_configs
+        "llm_configs",
         "user_notes",
         "mcp_servers",
         "agents",
@@ -1044,6 +1089,8 @@ def generate_sql_dump() -> str:
                 ("user_notes", "id"),
                 ("cron_jobs", "id"),
                 ("cron_job_logs", "id"),
+                ("llm_configs", "id"),
+                ("llm_token_usage", "id"),
                 ("audio_transcriptions", "id"),
                 ("chat_history", "id"),
                 ("users", "user_id"),
@@ -1675,4 +1722,617 @@ def toggle_mcp_server(name: str, is_active: Optional[bool] = None) -> bool:
     except Exception as e:
         logging.error("Erro ao alternar status do servidor MCP '%s': %s", name, e)
         return False
+
+
+# =====================================================================
+# GERENCIAMENTO DE MÚLTIPLOS LLMs & CONTROLE DE TOKENS
+# =====================================================================
+
+VALID_LLM_PROVIDERS = {
+    "lm_studio",
+    "gemini",
+    "openai",
+    "claude",
+    "deepseek",
+    "qwen",
+    "kimi",
+    "cloudflare",
+    "custom",
+}
+
+
+def _row_to_llm_config(row) -> Dict[str, Any]:
+    return {
+        "id": row[0],
+        "name": row[1],
+        "provider": row[2],
+        "model": row[3],
+        "api_key": row[4] or "",
+        "base_url": row[5] or "",
+        "is_active": bool(row[6]),
+        "is_primary": bool(row[7]),
+        "is_backup": bool(row[8]),
+        "created_at": row[9],
+        "updated_at": row[10],
+    }
+
+
+def _sync_llm_roles_to_settings() -> None:
+    """Sincroniza LLM Principal e Backup ativos da tabela llm_configs para settings (compatibilidade CLI/Telegram/Cron)."""
+    try:
+        primary = get_primary_llm_config()
+        if primary:
+            set_setting("llm_provider", primary["provider"])
+            set_setting("active_model", primary["model"])
+            set_setting("provider_api_key", primary.get("api_key", ""))
+            set_setting("provider_base_url", primary.get("base_url", ""))
+            if primary.get("api_key"):
+                set_setting(f"api_key_{primary['provider']}", primary["api_key"])
+
+        backup = get_backup_llm_config_entry()
+        if backup:
+            set_backup_llm_config(
+                enabled=True,
+                provider=backup["provider"],
+                model=backup["model"],
+                api_key=backup.get("api_key", ""),
+                base_url=backup.get("base_url", ""),
+            )
+        else:
+            set_backup_llm_config(enabled=False)
+    except Exception as e:
+        logging.warning("Falha ao sincronizar llm_configs com settings: %s", e)
+
+
+def seed_llm_configs_from_settings() -> None:
+    """Popula llm_configs automaticamente a partir de settings caso a tabela ainda esteja vazia."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM llm_configs")
+                count = cur.fetchone()[0]
+        if count > 0:
+            return
+
+        batch = get_settings_batch([
+            "llm_provider",
+            "active_model",
+            "provider_api_key",
+            "provider_base_url",
+            "backup_llm_enabled",
+            "backup_llm_provider",
+            "backup_active_model",
+            "backup_provider_api_key",
+            "backup_provider_base_url",
+        ])
+        p_prov = (batch.get("llm_provider") or "lm_studio").strip().lower()
+        p_mod = (batch.get("active_model") or "google/gemma-4-31b-qat").strip()
+        p_key = (batch.get("provider_api_key") or "").strip()
+        p_url = (batch.get("provider_base_url") or "").strip()
+
+        default_name = f"{p_prov.upper()} ({p_mod[:40]})"
+        create_llm_config(
+            name=default_name,
+            provider=p_prov if p_prov in VALID_LLM_PROVIDERS else "lm_studio",
+            model=p_mod,
+            api_key=p_key,
+            base_url=p_url,
+            is_active=True,
+            is_primary=True,
+            is_backup=False,
+        )
+
+        b_prov = (batch.get("backup_llm_provider") or "").strip().lower()
+        b_mod = (batch.get("backup_active_model") or "").strip()
+        b_enabled = str(batch.get("backup_llm_enabled", "false")).lower() in ("true", "1", "yes")
+        if b_prov and b_mod and b_prov in VALID_LLM_PROVIDERS:
+            b_name = f"Backup {b_prov.upper()} ({b_mod[:35]})"
+            create_llm_config(
+                name=b_name,
+                provider=b_prov,
+                model=b_mod,
+                api_key=(batch.get("backup_provider_api_key") or "").strip(),
+                base_url=(batch.get("backup_provider_base_url") or "").strip(),
+                is_active=b_enabled,
+                is_primary=False,
+                is_backup=b_enabled,
+            )
+    except Exception as e:
+        logging.warning("Erro ao executar seed_llm_configs_from_settings: %s", e)
+
+
+def list_llm_configs(only_active: bool = False) -> List[Dict[str, Any]]:
+    """Lista todas as configurações de LLM cadastradas (principal e backup primeiro)."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                query = """
+                    SELECT id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                    FROM llm_configs
+                """
+                if only_active:
+                    query += " WHERE is_active = TRUE"
+                query += " ORDER BY is_primary DESC, is_backup DESC, is_active DESC, name ASC"
+                cur.execute(query)
+                rows = cur.fetchall()
+        return [_row_to_llm_config(r) for r in rows]
+    except Exception as e:
+        logging.error("Erro ao listar llm_configs: %s", e)
+        return []
+
+
+def get_llm_config(config_id: int) -> Optional[Dict[str, Any]]:
+    """Busca uma configuração de LLM pelo ID."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                    FROM llm_configs WHERE id = %s
+                """, (config_id,))
+                row = cur.fetchone()
+        return _row_to_llm_config(row) if row else None
+    except Exception as e:
+        logging.error("Erro ao buscar llm_config #%s: %s", config_id, e)
+        return None
+
+
+def get_primary_llm_config() -> Optional[Dict[str, Any]]:
+    """Retorna o LLM configurado como principal (e ativo)."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                    FROM llm_configs
+                    WHERE is_primary = TRUE AND is_active = TRUE
+                    ORDER BY id ASC LIMIT 1
+                """)
+                row = cur.fetchone()
+        return _row_to_llm_config(row) if row else None
+    except Exception as e:
+        logging.debug("Erro ao buscar LLM principal em llm_configs: %s", e)
+        return None
+
+
+def get_backup_llm_config_entry() -> Optional[Dict[str, Any]]:
+    """Retorna o LLM configurado como backup de failover (e ativo)."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                    FROM llm_configs
+                    WHERE is_backup = TRUE AND is_active = TRUE
+                    ORDER BY id ASC LIMIT 1
+                """)
+                row = cur.fetchone()
+        return _row_to_llm_config(row) if row else None
+    except Exception as e:
+        logging.debug("Erro ao buscar LLM backup em llm_configs: %s", e)
+        return None
+
+
+def create_llm_config(
+    name: str,
+    provider: str,
+    model: str,
+    api_key: str = "",
+    base_url: str = "",
+    is_active: bool = True,
+    is_primary: bool = False,
+    is_backup: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Cadastra uma nova configuração de LLM."""
+    clean_name = clean_string(name).strip()
+    clean_prov = clean_string(provider).strip().lower()
+    clean_model = clean_string(model).strip()
+    clean_key = clean_string(api_key or "").strip()
+    clean_url = clean_string(base_url or "").strip()
+
+    if not clean_name:
+        return None, "O nome da configuração do LLM é obrigatório."
+    if clean_prov not in VALID_LLM_PROVIDERS:
+        return None, f"Provedor inválido '{clean_prov}'. Opções: {', '.join(sorted(VALID_LLM_PROVIDERS))}."
+    if not clean_model:
+        return None, "O identificador do modelo é obrigatório."
+
+    if (is_primary or is_backup) and not is_active:
+        return None, "Um modelo desativado não pode ser definido como Principal ou Backup."
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                if is_primary:
+                    cur.execute("UPDATE llm_configs SET is_primary = FALSE WHERE is_primary = TRUE")
+                if is_backup:
+                    cur.execute("UPDATE llm_configs SET is_backup = FALSE WHERE is_backup = TRUE")
+
+                cur.execute("""
+                    INSERT INTO llm_configs (name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                """, (clean_name, clean_prov, clean_model, clean_key, clean_url, is_active, is_primary, is_backup, now_brt(), now_brt()))
+                row = cur.fetchone()
+            conn.commit()
+
+        created = _row_to_llm_config(row)
+        if is_primary or is_backup:
+            _sync_llm_roles_to_settings()
+        return created, None
+    except psycopg.errors.UniqueViolation:
+        return None, f"Já existe um LLM cadastrado com o nome '{clean_name}'."
+    except Exception as e:
+        logging.error("Erro ao cadastrar llm_config '%s': %s", clean_name, e)
+        return None, f"Erro ao salvar configuração de LLM: {e}"
+
+
+def update_llm_config(
+    config_id: int,
+    name: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    is_active: Optional[bool] = None,
+    is_primary: Optional[bool] = None,
+    is_backup: Optional[bool] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Atualiza uma configuração de LLM existente (mantém api_key atual se api_key for None ou vazia)."""
+    existing = get_llm_config(config_id)
+    if not existing:
+        return None, f"Configuração de LLM #{config_id} não encontrada."
+
+    new_name = clean_string(name).strip() if name is not None and name.strip() else existing["name"]
+    new_prov = clean_string(provider).strip().lower() if provider is not None and provider.strip() else existing["provider"]
+    new_model = clean_string(model).strip() if model is not None and model.strip() else existing["model"]
+    new_key = clean_string(api_key).strip() if api_key is not None and api_key.strip() else existing["api_key"]
+    new_url = clean_string(base_url).strip() if base_url is not None else existing["base_url"]
+    new_active = existing["is_active"] if is_active is None else bool(is_active)
+    new_primary = existing["is_primary"] if is_primary is None else bool(is_primary)
+    new_backup = existing["is_backup"] if is_backup is None else bool(is_backup)
+
+    if new_prov not in VALID_LLM_PROVIDERS:
+        return None, f"Provedor inválido '{new_prov}'."
+    if not new_active and new_primary:
+        return None, "Não é possível desativar o LLM Principal atual. Selecione outro LLM como Principal primeiro."
+    if not new_active and new_backup:
+        new_backup = False
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                if new_primary and not existing["is_primary"]:
+                    cur.execute("UPDATE llm_configs SET is_primary = FALSE WHERE is_primary = TRUE AND id <> %s", (config_id,))
+                if new_backup and not existing["is_backup"]:
+                    cur.execute("UPDATE llm_configs SET is_backup = FALSE WHERE is_backup = TRUE AND id <> %s", (config_id,))
+
+                cur.execute("""
+                    UPDATE llm_configs
+                    SET name = %s, provider = %s, model = %s, api_key = %s, base_url = %s,
+                        is_active = %s, is_primary = %s, is_backup = %s, updated_at = %s
+                    WHERE id = %s
+                    RETURNING id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                """, (new_name, new_prov, new_model, new_key, new_url, new_active, new_primary, new_backup, now_brt(), config_id))
+                row = cur.fetchone()
+            conn.commit()
+
+        updated = _row_to_llm_config(row)
+        _sync_llm_roles_to_settings()
+        return updated, None
+    except psycopg.errors.UniqueViolation:
+        return None, f"Já existe outro LLM cadastrado com o nome '{new_name}'."
+    except Exception as e:
+        logging.error("Erro ao atualizar llm_config #%s: %s", config_id, e)
+        return None, f"Erro ao atualizar configuração de LLM: {e}"
+
+
+def toggle_llm_config(config_id: int, is_active: Optional[bool] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Ativa ou desativa um LLM. Bloqueia desativar o Principal; ao desativar o Backup, desliga o failover."""
+    existing = get_llm_config(config_id)
+    if not existing:
+        return None, f"Configuração de LLM #{config_id} não encontrada."
+
+    target_state = (not existing["is_active"]) if is_active is None else bool(is_active)
+    if not target_state and existing["is_primary"]:
+        return None, "Não é possível desativar o LLM Principal atual. Defina outro LLM como Principal antes de desativar este."
+
+    new_backup = existing["is_backup"] if target_state else False
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE llm_configs
+                    SET is_active = %s, is_backup = %s, updated_at = %s
+                    WHERE id = %s
+                    RETURNING id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                """, (target_state, new_backup, now_brt(), config_id))
+                row = cur.fetchone()
+            conn.commit()
+        updated = _row_to_llm_config(row)
+        _sync_llm_roles_to_settings()
+        return updated, None
+    except Exception as e:
+        logging.error("Erro ao alternar status de llm_config #%s: %s", config_id, e)
+        return None, f"Erro ao alternar status do LLM: {e}"
+
+
+def set_primary_llm_config(config_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Define o LLM indicado como Principal (requer que esteja ativo)."""
+    existing = get_llm_config(config_id)
+    if not existing:
+        return None, f"Configuração de LLM #{config_id} não encontrada."
+    if not existing["is_active"]:
+        return None, f"O LLM '{existing['name']}' está desativado. Ative-o antes de defini-lo como Principal."
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE llm_configs SET is_primary = FALSE WHERE is_primary = TRUE")
+                cur.execute("""
+                    UPDATE llm_configs
+                    SET is_primary = TRUE, updated_at = %s
+                    WHERE id = %s
+                    RETURNING id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                """, (now_brt(), config_id))
+                row = cur.fetchone()
+            conn.commit()
+        updated = _row_to_llm_config(row)
+        _sync_llm_roles_to_settings()
+        return updated, None
+    except Exception as e:
+        logging.error("Erro ao definir llm_config #%s como principal: %s", config_id, e)
+        return None, f"Erro ao ativar LLM Principal: {e}"
+
+
+def set_backup_llm_config_entry(config_id: int, enabled: Optional[bool] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Define ou remove um LLM como Backup de Failover (requer que esteja ativo ao ligar)."""
+    existing = get_llm_config(config_id)
+    if not existing:
+        return None, f"Configuração de LLM #{config_id} não encontrada."
+
+    target_backup = (not existing["is_backup"]) if enabled is None else bool(enabled)
+    if target_backup and not existing["is_active"]:
+        return None, f"O LLM '{existing['name']}' está desativado. Ative-o antes de defini-lo como Backup."
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                if target_backup:
+                    cur.execute("UPDATE llm_configs SET is_backup = FALSE WHERE is_backup = TRUE")
+                cur.execute("""
+                    UPDATE llm_configs
+                    SET is_backup = %s, updated_at = %s
+                    WHERE id = %s
+                    RETURNING id, name, provider, model, api_key, base_url, is_active, is_primary, is_backup, created_at, updated_at
+                """, (target_backup, now_brt(), config_id))
+                row = cur.fetchone()
+            conn.commit()
+        updated = _row_to_llm_config(row)
+        _sync_llm_roles_to_settings()
+        return updated, None
+    except Exception as e:
+        logging.error("Erro ao configurar backup llm_config #%s: %s", config_id, e)
+        return None, f"Erro ao configurar LLM de Backup: {e}"
+
+
+def delete_llm_config(config_id: int) -> Tuple[bool, Optional[str]]:
+    """Remove uma configuração de LLM (bloqueia exclusão se for o LLM Principal ativo)."""
+    existing = get_llm_config(config_id)
+    if not existing:
+        return False, f"Configuração de LLM #{config_id} não encontrada."
+    if existing["is_primary"]:
+        return False, "Não é possível remover o LLM Principal atual. Selecione outro LLM como Principal antes de remover."
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM llm_configs WHERE id = %s", (config_id,))
+                deleted = cur.rowcount > 0
+            conn.commit()
+        if deleted:
+            _sync_llm_roles_to_settings()
+        return deleted, None
+    except Exception as e:
+        logging.error("Erro ao remover llm_config #%s: %s", config_id, e)
+        return False, f"Erro ao remover configuração de LLM: {e}"
+
+
+def record_llm_token_usage(
+    llm_config_id: Optional[int],
+    llm_name: str,
+    provider: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    is_estimated: bool = False,
+    source: str = "chat",
+    is_failover: bool = False,
+) -> bool:
+    """Registra o consumo de tokens de entrada e saída de uma chamada LLM em llm_token_usage."""
+    try:
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        tot_tok = in_tok + out_tok
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO llm_token_usage (
+                        llm_config_id, llm_name, provider, model,
+                        input_tokens, output_tokens, total_tokens,
+                        is_estimated, source, is_failover, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """, (
+                    llm_config_id,
+                    clean_string(llm_name or f"{provider}:{model}")[:100],
+                    clean_string(provider or "unknown")[:30],
+                    clean_string(model or "unknown")[:150],
+                    in_tok,
+                    out_tok,
+                    tot_tok,
+                    bool(is_estimated),
+                    clean_string(source or "chat")[:30],
+                    bool(is_failover),
+                    now_brt(),
+                ))
+            conn.commit()
+        return True
+    except Exception as e:
+        logging.warning("Falha ao gravar uso de tokens em llm_token_usage: %s", e)
+        return False
+
+
+def _usage_period_cutoff(period: str) -> Optional[datetime]:
+    p = (period or "all").strip().lower()
+    now = now_brt()
+    if p == "today":
+        return now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if p == "7d":
+        return now - timedelta(days=7)
+    if p == "30d":
+        return now - timedelta(days=30)
+    return None
+
+
+def get_llm_token_usage_summary(period: str = "all") -> Dict[str, Any]:
+    """Retorna totais consolidados de consumo de tokens por LLM no período solicitado (today, 7d, 30d, all)."""
+    cutoff = _usage_period_cutoff(period)
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                where_clause = "WHERE u.created_at >= %s" if cutoff else ""
+                params = (cutoff,) if cutoff else ()
+                cur.execute(f"""
+                    SELECT
+                        u.llm_config_id,
+                        COALESCE(c.name, u.llm_name) AS display_name,
+                        u.provider,
+                        u.model,
+                        COUNT(*) AS requests,
+                        COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
+                        COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(u.total_tokens), 0) AS total_tokens,
+                        COALESCE(SUM(CASE WHEN u.is_estimated THEN 1 ELSE 0 END), 0) AS estimated_requests,
+                        MAX(u.created_at) AS last_used_at
+                    FROM llm_token_usage u
+                    LEFT JOIN llm_configs c ON c.id = u.llm_config_id
+                    {where_clause}
+                    GROUP BY u.llm_config_id, COALESCE(c.name, u.llm_name), u.provider, u.model
+                    ORDER BY total_tokens DESC, requests DESC
+                """, params)
+                rows = cur.fetchall()
+
+        by_llm = []
+        tot_req = tot_in = tot_out = tot_all = tot_est = 0
+        for r in rows:
+            req_c = int(r[4] or 0)
+            in_c = int(r[5] or 0)
+            out_c = int(r[6] or 0)
+            all_c = int(r[7] or 0)
+            est_c = int(r[8] or 0)
+            tot_req += req_c
+            tot_in += in_c
+            tot_out += out_c
+            tot_all += all_c
+            tot_est += est_c
+            by_llm.append({
+                "llm_config_id": r[0],
+                "llm_name": r[1],
+                "provider": r[2],
+                "model": r[3],
+                "requests": req_c,
+                "input_tokens": in_c,
+                "output_tokens": out_c,
+                "total_tokens": all_c,
+                "estimated_requests": est_c,
+                "last_used_at": r[9].strftime("%d/%m/%Y %H:%M:%S") if hasattr(r[9], "strftime") else (str(r[9]) if r[9] else None),
+            })
+
+        return {
+            "period": period,
+            "totals": {
+                "requests": tot_req,
+                "input_tokens": tot_in,
+                "output_tokens": tot_out,
+                "total_tokens": tot_all,
+                "estimated_requests": tot_est,
+            },
+            "by_llm": by_llm,
+        }
+    except Exception as e:
+        logging.error("Erro ao consultar resumo de tokens: %s", e)
+        return {
+            "period": period,
+            "totals": {"requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "estimated_requests": 0},
+            "by_llm": [],
+        }
+
+
+def list_recent_token_usage(limit: int = 30, llm_config_id: Optional[int] = None, period: str = "all") -> List[Dict[str, Any]]:
+    """Lista as chamadas recentes registradas na tabela llm_token_usage."""
+    cutoff = _usage_period_cutoff(period)
+    clauses = []
+    params: List[Any] = []
+    if llm_config_id is not None:
+        clauses.append("u.llm_config_id = %s")
+        params.append(llm_config_id)
+    if cutoff is not None:
+        clauses.append("u.created_at >= %s")
+        params.append(cutoff)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    SELECT
+                        u.id, u.llm_config_id, COALESCE(c.name, u.llm_name),
+                        u.provider, u.model, u.input_tokens, u.output_tokens, u.total_tokens,
+                        u.is_estimated, u.source, u.is_failover, u.created_at
+                    FROM llm_token_usage u
+                    LEFT JOIN llm_configs c ON c.id = u.llm_config_id
+                    {where_sql}
+                    ORDER BY u.id DESC
+                    LIMIT %s
+                """, tuple(params))
+                rows = cur.fetchall()
+        return [
+            {
+                "id": r[0],
+                "llm_config_id": r[1],
+                "llm_name": r[2],
+                "provider": r[3],
+                "model": r[4],
+                "input_tokens": int(r[5] or 0),
+                "output_tokens": int(r[6] or 0),
+                "total_tokens": int(r[7] or 0),
+                "is_estimated": bool(r[8]),
+                "source": r[9],
+                "is_failover": bool(r[10]),
+                "created_at": r[11].strftime("%d/%m/%Y %H:%M:%S") if hasattr(r[11], "strftime") else str(r[11]),
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        logging.error("Erro ao listar histórico recente de tokens: %s", e)
+        return []
+
+
+def clear_llm_token_usage(llm_config_id: Optional[int] = None) -> int:
+    """Limpa registros de consumo de tokens (global ou de um LLM específico)."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                if llm_config_id is not None:
+                    cur.execute("DELETE FROM llm_token_usage WHERE llm_config_id = %s", (llm_config_id,))
+                else:
+                    cur.execute("DELETE FROM llm_token_usage")
+                deleted = cur.rowcount or 0
+            conn.commit()
+        return deleted
+    except Exception as e:
+        logging.error("Erro ao limpar histórico de tokens: %s", e)
+        return 0
+
 

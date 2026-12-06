@@ -33,6 +33,7 @@ function loadInitialData() {
   loadChatHistory();
   loadSessions();
   loadToolsCatalog();
+  loadQuickLlmPicker();
 }
 
 function showAuthModal(errorText = '') {
@@ -169,7 +170,8 @@ function switchView(viewName) {
     chat: 'Chat',
     sessions: 'Sessions History',
     notes: 'Files & Memory',
-    agents: 'Models & Specialist Agents',
+    llms: 'LLMs & Token Usage',
+    agents: 'Specialist Agents',
     logs: 'System Logs',
     cron: 'Cron Scheduled Jobs',
     skills: 'Skills & Native Tools',
@@ -189,6 +191,7 @@ function switchView(viewName) {
   // Carrega dados sob demanda da view
   if (viewName === 'notes') loadNotes();
   if (viewName === 'mcp') loadMcpServers();
+  if (viewName === 'llms') loadLlmsView();
   if (viewName === 'agents') loadAgents();
   if (viewName === 'cron') {
     loadCronJobs();
@@ -383,6 +386,12 @@ async function submitTerminalPrompt() {
               contentEl.innerHTML = formatTerminalMarkdown(finalContent);
               state.lastAssistantResponse = finalContent;
               scrollToBottom();
+            } else if (data.type === 'usage') {
+              const estTag = data.is_estimated ? ' ~est' : '';
+              updateStatusTicker(
+                `ready | tokens: +${formatNumber(data.input_tokens)} in / +${formatNumber(data.output_tokens)} out (${formatNumber(data.total_tokens)}${estTag})`
+              );
+              loadSystemStatus();
             } else if (data.type === 'error') {
               finalContent = data.content;
               contentEl.innerHTML = `<span style="color: var(--red);">${escapeHtml(finalContent)}</span>`;
@@ -567,6 +576,9 @@ function initActionButtons() {
     btnInspectMcp.addEventListener('click', inspectMcpTools);
   }
 
+  // LLMs & Tokens
+  initLlmManagementControls();
+
   // Logs
   const btnRefreshLogs = document.getElementById('btn-refresh-logs');
   if (btnRefreshLogs) btnRefreshLogs.addEventListener('click', loadLogs);
@@ -633,6 +645,10 @@ async function loadSystemStatus() {
         badge.className = 'status-badge stopped';
         badge.innerHTML = '<span class="pulse-dot stopped"></span> LLM Offline';
       }
+    }
+
+    if (data.today_tokens && document.getElementById('sidebar-tokens-today')) {
+      document.getElementById('sidebar-tokens-today').textContent = formatNumber(data.today_tokens.total_tokens || 0);
     }
 
     if (data.total_messages !== undefined) {
@@ -1279,5 +1295,508 @@ async function loadConfigAndChannels() {
     }
   } catch (err) {
     if (configBox) configBox.textContent = `Erro ao carregar configurações: ${err.message}`;
+  }
+}
+
+// =====================================================================
+// GERENCIAMENTO DE MÚLTIPLOS LLMs & CONTROLE DE TOKENS
+// =====================================================================
+
+const LLM_PROVIDER_SUGGESTIONS = {
+  lm_studio: {
+    models: ['google/gemma-4-31b-qat', 'qwen2.5-14b-instruct', 'llama-3.1-8b-instruct'],
+    urlLabel: 'Base URL LM Studio (Opcional):',
+    urlPlaceholder: 'Ex: http://host.docker.internal:1234 (vazio usa LM_STUDIO_URL)'
+  },
+  gemini: {
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    urlLabel: 'Base URL (Opcional):',
+    urlPlaceholder: 'Padrão: https://generativelanguage.googleapis.com/v1beta/openai'
+  },
+  openai: {
+    models: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+    urlLabel: 'Base URL (Opcional):',
+    urlPlaceholder: 'Padrão: https://api.openai.com/v1'
+  },
+  qwen: {
+    models: ['qwen-plus', 'qwen-turbo', 'qwen-max', 'qwen3-32b'],
+    urlLabel: 'Base URL (Opcional):',
+    urlPlaceholder: 'Padrão: https://dashscope.aliyuncs.com/compatible-mode/v1'
+  },
+  claude: {
+    models: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+    urlLabel: 'Base URL (Opcional):',
+    urlPlaceholder: 'Padrão: https://api.anthropic.com/v1'
+  },
+  deepseek: {
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    urlLabel: 'Base URL (Opcional):',
+    urlPlaceholder: 'Padrão: https://api.deepseek.com/v1'
+  },
+  kimi: {
+    models: ['moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k'],
+    urlLabel: 'Base URL (Opcional):',
+    urlPlaceholder: 'Padrão: https://api.moonshot.cn/v1'
+  },
+  cloudflare: {
+    models: ['@cf/qwen/qwen3-30b-a3b-fp8', '@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.1-70b-instruct'],
+    urlLabel: 'Cloudflare Account ID:',
+    urlPlaceholder: 'Seu Account ID da Cloudflare (vazio usa CLOUDFLARE_ACCOUNT_ID)'
+  },
+  custom: {
+    models: [],
+    urlLabel: 'Base URL (Obrigatório para Custom):',
+    urlPlaceholder: 'Ex: http://localhost:11434/v1'
+  }
+};
+
+let _cachedLlmConfigs = [];
+
+function formatNumber(n) {
+  const num = Number(n || 0);
+  return Number.isFinite(num) ? num.toLocaleString('pt-BR') : '0';
+}
+
+function updateLlmProviderHints() {
+  const provEl = document.getElementById('llm-provider');
+  const dlEl = document.getElementById('llm-model-suggestions');
+  const urlLabelEl = document.getElementById('llm-base-url-label');
+  const urlInputEl = document.getElementById('llm-base-url');
+  if (!provEl) return;
+
+  const info = LLM_PROVIDER_SUGGESTIONS[provEl.value] || LLM_PROVIDER_SUGGESTIONS.custom;
+  if (dlEl) {
+    dlEl.innerHTML = info.models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
+  }
+  if (urlLabelEl) urlLabelEl.textContent = info.urlLabel;
+  if (urlInputEl) urlInputEl.placeholder = info.urlPlaceholder;
+}
+
+function showLlmFeedback(type, text) {
+  const box = document.getElementById('llm-feedback');
+  if (!box) return;
+  box.className = `form-feedback ${type}`;
+  const icon = type === 'success' ? '✅' : (type === 'error' ? '❌' : '⏳');
+  box.innerHTML = `<span>${icon}</span> <span>${escapeHtml(text)}</span>`;
+  box.style.display = 'flex';
+  if (type === 'success') {
+    setTimeout(() => {
+      if (box.className.includes('success')) box.style.display = 'none';
+    }, 6000);
+  }
+}
+
+function resetLlmForm() {
+  const editId = document.getElementById('llm-edit-id');
+  const formTitle = document.getElementById('llm-form-title');
+  const btnCancel = document.getElementById('btn-llm-cancel-edit');
+  const btnSave = document.getElementById('btn-save-llm');
+  const form = document.getElementById('form-llm-config');
+  if (form) form.reset();
+  if (editId) editId.value = '';
+  if (formTitle) formTitle.textContent = 'Adicionar Novo LLM';
+  if (btnCancel) btnCancel.style.display = 'none';
+  if (btnSave) btnSave.textContent = 'Salvar LLM 💾';
+  const chkActive = document.getElementById('llm-is-active');
+  if (chkActive) chkActive.checked = true;
+  updateLlmProviderHints();
+}
+
+function startEditLlm(llmId) {
+  const cfg = _cachedLlmConfigs.find(c => c.id === llmId);
+  if (!cfg) return;
+  document.getElementById('llm-edit-id').value = String(cfg.id);
+  document.getElementById('llm-name').value = cfg.name || '';
+  document.getElementById('llm-provider').value = cfg.provider || 'lm_studio';
+  updateLlmProviderHints();
+  document.getElementById('llm-model').value = cfg.model || '';
+  document.getElementById('llm-api-key').value = '';
+  document.getElementById('llm-base-url').value = cfg.base_url || '';
+  document.getElementById('llm-is-active').checked = !!cfg.is_active;
+  document.getElementById('llm-is-primary').checked = !!cfg.is_primary;
+  document.getElementById('llm-is-backup').checked = !!cfg.is_backup;
+
+  document.getElementById('llm-form-title').textContent = `Editando LLM #${cfg.id}: ${cfg.name}`;
+  document.getElementById('btn-llm-cancel-edit').style.display = 'inline-block';
+  document.getElementById('btn-save-llm').textContent = 'Atualizar LLM 💾';
+  document.getElementById('llm-name').focus();
+}
+
+function initLlmManagementControls() {
+  const provEl = document.getElementById('llm-provider');
+  if (provEl) {
+    provEl.addEventListener('change', updateLlmProviderHints);
+    updateLlmProviderHints();
+  }
+
+  const form = document.getElementById('form-llm-config');
+  if (form) {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await saveLlmConfigForm();
+    });
+  }
+
+  const btnCancel = document.getElementById('btn-llm-cancel-edit');
+  if (btnCancel) btnCancel.addEventListener('click', resetLlmForm);
+
+  const btnRefreshLlms = document.getElementById('btn-refresh-llms');
+  if (btnRefreshLlms) btnRefreshLlms.addEventListener('click', loadLlmsList);
+
+  const btnRefreshUsage = document.getElementById('btn-refresh-usage');
+  if (btnRefreshUsage) btnRefreshUsage.addEventListener('click', loadLlmUsage);
+
+  const periodSel = document.getElementById('select-usage-period');
+  if (periodSel) periodSel.addEventListener('change', loadLlmUsage);
+
+  const btnClearUsage = document.getElementById('btn-clear-usage');
+  if (btnClearUsage) btnClearUsage.addEventListener('click', clearLlmUsage);
+
+  const btnOpenLlms = document.getElementById('btn-open-llms-view');
+  if (btnOpenLlms) btnOpenLlms.addEventListener('click', () => switchView('llms'));
+
+  const quickSel = document.getElementById('select-quick-llm');
+  if (quickSel) {
+    quickSel.addEventListener('change', async (e) => {
+      const idVal = Number(e.target.value);
+      if (!idVal) return;
+      await activateLlmAsPrimary(idVal, true);
+    });
+  }
+}
+
+async function loadLlmsView() {
+  await Promise.all([loadLlmsList(), loadLlmUsage()]);
+}
+
+async function loadQuickLlmPicker() {
+  const sel = document.getElementById('select-quick-llm');
+  if (!sel) return;
+  try {
+    const res = await apiFetch('/api/llms?only_active=true');
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = data.llms || [];
+    if (list.length === 0) {
+      sel.innerHTML = '<option value="">Nenhum LLM ativo</option>';
+      return;
+    }
+    sel.innerHTML = list.map(c => {
+      const star = c.is_primary ? '⭐ ' : '';
+      return `<option value="${c.id}" ${c.is_primary ? 'selected' : ''}>${escapeHtml(star + c.name)}</option>`;
+    }).join('');
+  } catch (err) {
+    console.error('Erro ao carregar seletor rápido de LLM:', err);
+  }
+}
+
+async function loadLlmsList() {
+  const tbody = document.getElementById('tbody-llms');
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="7" class="text-center">Carregando LLMs...</td></tr>';
+
+  try {
+    const res = await apiFetch('/api/llms');
+    if (!res.ok) return;
+    const data = await res.json();
+    const llms = data.llms || [];
+    _cachedLlmConfigs = llms;
+
+    if (llms.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="text-center" style="color:var(--text-muted);">Nenhum LLM cadastrado. Use o formulário acima para adicionar.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = '';
+    llms.forEach(c => {
+      const tr = document.createElement('tr');
+      const roleBadges = [
+        c.is_primary ? '<span class="role-badge primary">⭐ PRINCIPAL</span>' : '',
+        c.is_backup ? '<span class="role-badge backup">🛡️ BACKUP</span>' : ''
+      ].filter(Boolean).join('');
+
+      const statusBadge = c.is_active
+        ? '<span class="status-badge running"><span class="pulse-dot"></span> Ativo</span>'
+        : '<span class="status-badge stopped"><span class="pulse-dot stopped"></span> Desativado</span>';
+
+      const keyLabel = c.has_api_key
+        ? '<span style="color:var(--green-bright);">Configurada</span>'
+        : '<span style="color:var(--text-muted);">Nenhuma</span>';
+
+      const totalTok = (c.usage && c.usage.total_tokens) ? formatNumber(c.usage.total_tokens) : '0';
+      const toggleLabel = c.is_active ? 'Desativar' : 'Ativar';
+      const backupLabel = c.is_backup ? 'Remover Backup' : 'Backup 🛡️';
+
+      tr.innerHTML = `
+        <td><strong>${escapeHtml(c.name)}</strong></td>
+        <td>
+          <span class="terminal-badge">${escapeHtml((c.provider || '').toUpperCase())}</span>
+          <div style="margin-top:4px; font-size:11px; color:var(--text-bright);"><code>${escapeHtml(c.model)}</code></div>
+        </td>
+        <td><code style="font-size:11px; word-break:break-all;">${escapeHtml(c.base_url || 'Padrão')}</code></td>
+        <td>${keyLabel}</td>
+        <td>
+          <div style="display:flex; flex-direction:column; gap:4px;">
+            <div>${roleBadges}</div>
+            <div>${statusBadge}</div>
+          </div>
+        </td>
+        <td><strong>${totalTok}</strong></td>
+        <td>
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            ${!c.is_primary && c.is_active ? `<button class="btn-action-small btn-llm-primary" data-id="${c.id}" title="Definir como Principal">Usar ⭐</button>` : ''}
+            ${c.is_active ? `<button class="btn-action-small btn-llm-backup" data-id="${c.id}" title="Definir/Remover como Backup">${backupLabel}</button>` : ''}
+            <button class="btn-action-small btn-llm-toggle" data-id="${c.id}" title="Ativar/Desativar modelo">${toggleLabel}</button>
+            <button class="btn-action-small btn-llm-test" data-id="${c.id}" title="Testar conexão">Testar 🔌</button>
+            <button class="btn-action-small btn-llm-edit" data-id="${c.id}" title="Editar configuração">Editar ✏️</button>
+            ${!c.is_primary ? `<button class="btn-delete-small btn-llm-delete" data-id="${c.id}" title="Remover LLM">✖</button>` : ''}
+          </div>
+        </td>
+      `;
+
+      const bPrim = tr.querySelector('.btn-llm-primary');
+      if (bPrim) bPrim.addEventListener('click', () => activateLlmAsPrimary(c.id));
+      const bBack = tr.querySelector('.btn-llm-backup');
+      if (bBack) bBack.addEventListener('click', () => toggleLlmBackup(c.id));
+      const bTog = tr.querySelector('.btn-llm-toggle');
+      if (bTog) bTog.addEventListener('click', () => toggleLlmActive(c.id));
+      const bTest = tr.querySelector('.btn-llm-test');
+      if (bTest) bTest.addEventListener('click', () => testLlmConfig(c.id, c.name));
+      const bEdit = tr.querySelector('.btn-llm-edit');
+      if (bEdit) bEdit.addEventListener('click', () => startEditLlm(c.id));
+      const bDel = tr.querySelector('.btn-llm-delete');
+      if (bDel) bDel.addEventListener('click', () => deleteLlmConfig(c.id, c.name));
+
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--red);">Erro ao carregar LLMs: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+async function saveLlmConfigForm() {
+  const editId = document.getElementById('llm-edit-id').value.trim();
+  const payload = {
+    name: document.getElementById('llm-name').value.trim(),
+    provider: document.getElementById('llm-provider').value,
+    model: document.getElementById('llm-model').value.trim(),
+    api_key: document.getElementById('llm-api-key').value.trim(),
+    base_url: document.getElementById('llm-base-url').value.trim(),
+    is_active: document.getElementById('llm-is-active').checked,
+    is_primary: document.getElementById('llm-is-primary').checked,
+    is_backup: document.getElementById('llm-is-backup').checked,
+  };
+  if (!payload.name || !payload.model) {
+    showLlmFeedback('error', 'Preencha Nome e Modelo.');
+    return;
+  }
+
+  const btnSave = document.getElementById('btn-save-llm');
+  const orig = btnSave ? btnSave.textContent : '';
+  if (btnSave) {
+    btnSave.disabled = true;
+    btnSave.textContent = 'Salvando... ⏳';
+  }
+
+  try {
+    const url = editId ? `/api/llms/${editId}` : '/api/llms';
+    const method = editId ? 'PUT' : 'POST';
+    const res = await apiFetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showLlmFeedback('success', data.message || 'LLM salvo com sucesso!');
+      resetLlmForm();
+      await Promise.all([loadLlmsList(), loadQuickLlmPicker(), loadSystemStatus()]);
+    } else {
+      showLlmFeedback('error', data.detail || 'Falha ao salvar configuração de LLM.');
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro de rede: ${err.message}`);
+  } finally {
+    if (btnSave) {
+      btnSave.disabled = false;
+      btnSave.textContent = orig;
+    }
+  }
+}
+
+async function activateLlmAsPrimary(llmId, silent = false) {
+  try {
+    const res = await apiFetch(`/api/llms/${llmId}/activate`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      if (!silent) showLlmFeedback('success', data.message);
+      await Promise.all([loadLlmsList(), loadQuickLlmPicker(), loadSystemStatus()]);
+    } else {
+      showLlmFeedback('error', data.detail || 'Não foi possível ativar o LLM como Principal.');
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro: ${err.message}`);
+  }
+}
+
+async function toggleLlmBackup(llmId) {
+  try {
+    const res = await apiFetch(`/api/llms/${llmId}/set-backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showLlmFeedback('success', data.message);
+      await Promise.all([loadLlmsList(), loadSystemStatus()]);
+    } else {
+      showLlmFeedback('error', data.detail || 'Não foi possível alterar o LLM de Backup.');
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro: ${err.message}`);
+  }
+}
+
+async function toggleLlmActive(llmId) {
+  try {
+    const res = await apiFetch(`/api/llms/${llmId}/toggle`, { method: 'PATCH' });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showLlmFeedback('info', data.message);
+      await Promise.all([loadLlmsList(), loadQuickLlmPicker(), loadSystemStatus()]);
+    } else {
+      showLlmFeedback('error', data.detail || 'Não foi possível alterar o status do LLM.');
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro: ${err.message}`);
+  }
+}
+
+async function testLlmConfig(llmId, llmName) {
+  showLlmFeedback('info', `Testando conectividade com '${llmName}'...`);
+  try {
+    const res = await apiFetch(`/api/llms/${llmId}/test`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showLlmFeedback('success', data.message || `Conexão com '${llmName}' OK!`);
+    } else {
+      showLlmFeedback('error', data.message || data.detail || `Falha ao conectar em '${llmName}'.`);
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro ao testar '${llmName}': ${err.message}`);
+  }
+}
+
+async function deleteLlmConfig(llmId, llmName) {
+  if (!confirm(`Remover o LLM '${llmName}'? (O histórico de tokens consumidos será preservado.)`)) return;
+  try {
+    const res = await apiFetch(`/api/llms/${llmId}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showLlmFeedback('info', data.message);
+      await Promise.all([loadLlmsList(), loadQuickLlmPicker(), loadSystemStatus()]);
+    } else {
+      showLlmFeedback('error', data.detail || 'Não foi possível remover o LLM.');
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro: ${err.message}`);
+  }
+}
+
+async function loadLlmUsage() {
+  const periodSel = document.getElementById('select-usage-period');
+  const period = periodSel ? periodSel.value : 'all';
+  const tbodySummary = document.getElementById('tbody-llm-usage');
+  const tbodyRecent = document.getElementById('tbody-llm-usage-recent');
+
+  try {
+    const res = await apiFetch(`/api/llms/usage?period=${encodeURIComponent(period)}&limit=30`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const totals = data.totals || {};
+    const byLlm = data.by_llm || [];
+    const recent = data.recent || [];
+
+    const setTxt = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = formatNumber(val);
+    };
+    setTxt('kpi-input-tokens', totals.input_tokens || 0);
+    setTxt('kpi-output-tokens', totals.output_tokens || 0);
+    setTxt('kpi-total-tokens', totals.total_tokens || 0);
+    setTxt('kpi-total-requests', totals.requests || 0);
+
+    if (tbodySummary) {
+      if (byLlm.length === 0) {
+        tbodySummary.innerHTML = '<tr><td colspan="7" class="text-center" style="color:var(--text-muted);">Nenhum consumo registrado neste período.</td></tr>';
+      } else {
+        const grandTotal = Math.max(1, Number(totals.total_tokens || 0));
+        tbodySummary.innerHTML = '';
+        byLlm.forEach(row => {
+          const pct = Math.min(100, Math.round((Number(row.total_tokens || 0) / grandTotal) * 100));
+          const estBadge = row.estimated_requests > 0
+            ? `<span class="role-badge estimated" title="${row.estimated_requests} chamada(s) estimada(s)">~est</span>`
+            : '';
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td><strong>${escapeHtml(row.llm_name)}</strong> ${estBadge}</td>
+            <td><span class="terminal-badge">${escapeHtml((row.provider || '').toUpperCase())}</span> <code>${escapeHtml(row.model)}</code></td>
+            <td>${formatNumber(row.requests)}</td>
+            <td>${formatNumber(row.input_tokens)}</td>
+            <td style="color:var(--green-bright);">${formatNumber(row.output_tokens)}</td>
+            <td>
+              <strong>${formatNumber(row.total_tokens)}</strong> <span style="color:var(--text-muted); font-size:11px;">(${pct}%)</span>
+              <div class="token-bar-track"><div class="token-bar-fill" style="width:${pct}%;"></div></div>
+            </td>
+            <td>${escapeHtml(row.last_used_at || '-')}</td>
+          `;
+          tbodySummary.appendChild(tr);
+        });
+      }
+    }
+
+    if (tbodyRecent) {
+      if (recent.length === 0) {
+        tbodyRecent.innerHTML = '<tr><td colspan="7" class="text-center" style="color:var(--text-muted);">Sem chamadas registradas neste período.</td></tr>';
+      } else {
+        tbodyRecent.innerHTML = '';
+        recent.forEach(r => {
+          const tags = [
+            r.is_failover ? '<span class="role-badge backup">failover</span>' : '',
+            r.is_estimated ? '<span class="role-badge estimated">~est</span>' : '<span class="role-badge">exato</span>'
+          ].filter(Boolean).join('');
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td>${escapeHtml(r.created_at)}</td>
+            <td><strong>${escapeHtml(r.llm_name)}</strong></td>
+            <td><span class="terminal-badge">${escapeHtml(r.source || 'chat')}</span></td>
+            <td>${formatNumber(r.input_tokens)}</td>
+            <td style="color:var(--green-bright);">${formatNumber(r.output_tokens)}</td>
+            <td><strong>${formatNumber(r.total_tokens)}</strong></td>
+            <td>${tags}</td>
+          `;
+          tbodyRecent.appendChild(tr);
+        });
+      }
+    }
+  } catch (err) {
+    if (tbodySummary) {
+      tbodySummary.innerHTML = `<tr><td colspan="7" style="color:var(--red);">Erro ao carregar consumo: ${escapeHtml(err.message)}</td></tr>`;
+    }
+  }
+}
+
+async function clearLlmUsage() {
+  if (!confirm('Deseja zerar todo o histórico de consumo de tokens?')) return;
+  try {
+    const res = await apiFetch('/api/llms/usage', { method: 'DELETE' });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      showLlmFeedback('info', data.message);
+      await Promise.all([loadLlmUsage(), loadLlmsList(), loadSystemStatus()]);
+    }
+  } catch (err) {
+    showLlmFeedback('error', `Erro ao limpar histórico: ${err.message}`);
   }
 }
