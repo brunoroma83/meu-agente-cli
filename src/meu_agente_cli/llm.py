@@ -828,7 +828,7 @@ def _parse_args_lenient(raw_args: str) -> Dict[str, Any]:
         return {}
         
     try:
-        parsed = json.loads(raw_args)
+        parsed = json.loads(raw_args, strict=False)
         if isinstance(parsed, dict):
             return parsed
     except Exception:
@@ -837,7 +837,7 @@ def _parse_args_lenient(raw_args: str) -> Dict[str, Any]:
     # 1. Converte chaves sem aspas para aspas: {chave: "valor", outro: 123} -> {"chave": "valor", "outro": 123}
     try:
         quoted = re.sub(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_\-]*)\s*:', r'\1"\2":', raw_args)
-        parsed = json.loads(quoted)
+        parsed = json.loads(quoted, strict=False)
         if isinstance(parsed, dict):
             return parsed
     except Exception:
@@ -924,7 +924,7 @@ def parse_tool_call(response_text: str) -> Optional[Dict[str, Any]]:
     raw_json = extract_json_object(text)
     if raw_json:
         try:
-            parsed = json.loads(raw_json)
+            parsed = json.loads(raw_json, strict=False)
             if isinstance(parsed, dict):
                 if "tool" in parsed:
                     return parsed
@@ -944,7 +944,7 @@ def parse_tool_call(response_text: str) -> Optional[Dict[str, Any]]:
     if match:
         raw_json = match.group(1).strip()
         try:
-            parsed = json.loads(raw_json)
+            parsed = json.loads(raw_json, strict=False)
             if isinstance(parsed, dict):
                 if "tool" in parsed:
                     return parsed
@@ -976,7 +976,18 @@ def parse_tool_call(response_text: str) -> Optional[Dict[str, Any]]:
                             cmd_val = cmd_val.replace(r'\n', '\n').replace(r'\"', '"')
                             args["command"] = cmd_val
                     elif tool_name == "tts_tool":
-                        text_match = re.search(r'"text"\s*:\s*"(.*)"', raw_json, re.DOTALL)
+                        # Captura "text" parando antes de campos irmãos (voice/title/rate/output_path) ou fechamento do objeto
+                        text_match = re.search(
+                            r'"text"\s*:\s*"(.*?)"\s*,\s*"(?:voice|title|rate|output_path)"\s*:',
+                            raw_json,
+                            re.DOTALL,
+                        )
+                        if not text_match:
+                            text_match = re.search(
+                                r'"text"\s*:\s*"(.*)"\s*\}',
+                                raw_json,
+                                re.DOTALL,
+                            )
                         if text_match:
                             text_val = text_match.group(1).strip()
                             for suffix in ['"} }', '"} \n}', '"}', '}']:

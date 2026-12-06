@@ -540,22 +540,25 @@ def pdf_tool(file_path: str, start_page: int = 1, end_page: Optional[int] = None
 
 def tts_tool(text: str, voice: str = "francisca", title: str = "audio_resumo") -> str:
     """
-    Sintetiza texto em áudio MP3 de alta fidelidade usando vozes neurais brasileiras (edge-tts).
+    Sintetiza texto em áudio MP3 de alta fidelidade usando vozes neurais brasileiras (edge-tts),
+    com fallback automático para gTTS caso o serviço principal falhe.
     """
     try:
         from meu_agente_cli import tts
         import os
         from pathlib import Path
         output_path = tts.synthesize_speech(text=text, voice=voice, title=title)
+        engine = tts.get_last_tts_engine() or "edge-tts"
         size_bytes = os.path.getsize(output_path)
         size_kb = size_bytes / 1024
         file_name = Path(output_path).name
+        voice_label = f"{voice.capitalize()} (edge-tts)" if engine == "edge-tts" else "Google TTS pt-BR (fallback automático)"
         return (
             f"[SUCCESS] Áudio narrado gerado com sucesso!\n"
             f"• Arquivo: {file_name}\n"
             f"• Caminho: {output_path}\n"
             f"• Tamanho: {size_kb:.1f} KB\n"
-            f"• Voz utilizada: {voice.capitalize()}\n"
+            f"• Voz utilizada: {voice_label}\n"
             f"O arquivo de áudio está pronto e disponível para reprodução ou envio direto."
         )
     except Exception as e:

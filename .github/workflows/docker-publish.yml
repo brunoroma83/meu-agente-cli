@@ -53,7 +53,8 @@ jobs:
             tests/test_p0_p1_fixes.py \
             tests/test_p2_architecture.py \
             tests/test_p3_polish.py \
-            tests/test_llm_management_and_tokens.py -v
+            tests/test_llm_management_and_tokens.py \
+            tests/test_tts_and_parser.py -v
 
   build-and-push:
     name: Build & Push Docker Image
