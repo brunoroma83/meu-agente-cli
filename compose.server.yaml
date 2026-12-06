@@ -30,9 +30,10 @@ x-common-env: &common-env
   # Cloudflare Workers AI (opcional)
   CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
   CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
-  # Segurança e acesso interno a servidores MCP na rede Docker
+  # Segurança (opcional: defina MCP_ALLOWED_HOSTS ou LLM_ALLOWED_HOSTS no .env se quiser restringir hosts)
   SECURITY_PASSWORD: ${SECURITY_PASSWORD:-}
-  MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-meu-financeiro-service,crm_app,planfood_app}
+  MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+  LLM_ALLOWED_HOSTS: ${LLM_ALLOWED_HOSTS:-}
 
 x-common-volumes: &common-volumes
   - agent_data:/root/.config/meu-agente-cli

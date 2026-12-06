@@ -139,19 +139,24 @@ def require_auth(request: Request) -> str:
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-def validate_mcp_url(url: str) -> str:
-    """Valida URL de endpoint MCP para evitar esquemas inválidos e SSRF em metadados de nuvem."""
+def _validate_http_url(
+    url: str,
+    *,
+    label: str = "URL",
+    allowed_hosts_env_var: Optional[str] = None,
+) -> str:
+    """Valida URL HTTP/HTTPS contra esquemas inválidos, credenciais embutidas e SSRF."""
     clean = (url or "").strip()
     if not clean or any(c in clean for c in ("\r", "\n", "\x00")):
-        raise HTTPException(status_code=400, detail="URL MCP inválida.")
+        raise HTTPException(status_code=400, detail=f"{label} inválida.")
 
     parsed = urlparse(clean)
     if parsed.scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="URL MCP deve utilizar esquema http:// ou https://.")
+        raise HTTPException(status_code=400, detail=f"{label} deve utilizar esquema http:// ou https://.")
     if not parsed.hostname:
-        raise HTTPException(status_code=400, detail="URL MCP sem hostname válido.")
+        raise HTTPException(status_code=400, detail=f"{label} sem hostname válido.")
     if parsed.username or parsed.password:
-        raise HTTPException(status_code=400, detail="URL MCP não deve conter credenciais embutidas na URL.")
+        raise HTTPException(status_code=400, detail=f"{label} não deve conter credenciais embutidas na URL.")
 
     host_lower = parsed.hostname.lower().strip("[]")
     if host_lower in _BLOCKED_SSRF_HOSTS:
@@ -164,13 +169,21 @@ def validate_mcp_url(url: str) -> str:
     except ValueError:
         pass
 
-    allowed_hosts_env = os.environ.get("MCP_ALLOWED_HOSTS", "").strip()
-    if allowed_hosts_env:
-        allowed_set = {h.strip().lower() for h in allowed_hosts_env.split(",") if h.strip()}
-        if host_lower not in allowed_set:
-            raise HTTPException(status_code=403, detail=f"Host '{host_lower}' não está na lista MCP_ALLOWED_HOSTS.")
+    if allowed_hosts_env_var:
+        allowed_hosts_env = os.environ.get(allowed_hosts_env_var, "").strip()
+        if allowed_hosts_env:
+            allowed_set = {h.strip().lower() for h in allowed_hosts_env.split(",") if h.strip()}
+            if host_lower not in allowed_set:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Host '{host_lower}' não está na lista {allowed_hosts_env_var}.",
+                )
 
     return clean
+
+def validate_mcp_url(url: str) -> str:
+    """Valida URL de endpoint MCP para evitar esquemas inválidos e SSRF em metadados de nuvem."""
+    return _validate_http_url(url, label="URL MCP", allowed_hosts_env_var="MCP_ALLOWED_HOSTS")
 
 def _sanitize_mcp_server_for_api(server: Dict[str, Any]) -> Dict[str, Any]:
     """Remove segredos (api_key) antes de expor metadados de servidor MCP na API HTTP."""
@@ -188,7 +201,7 @@ def _validate_optional_llm_base_url(provider: str, base_url: Optional[str]) -> s
         if any(c in clean for c in ("\r", "\n", "\x00", " ", "/")):
             raise HTTPException(status_code=400, detail="Account ID do Cloudflare inválido.")
         return clean
-    return validate_mcp_url(clean)
+    return _validate_http_url(clean, label="Base URL do LLM", allowed_hosts_env_var="LLM_ALLOWED_HOSTS")
 
 def _sanitize_llm_config_for_api(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Remove api_key em texto puro e formata datas antes de expor configuração LLM na API."""

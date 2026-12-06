@@ -264,6 +264,30 @@ class TestLLMWebApiEndpoints(unittest.TestCase):
         self.assertNotIn("cf-tok", r_cf.text)
         self.assertTrue(r_cf.json()["llm"]["has_api_key"])
 
+    def test_create_llm_ignores_mcp_allowed_hosts_for_external_base_url(self):
+        created_qwen = {
+            "id": 12, "name": "Qwen 3.8-Flash", "provider": "qwen", "model": "qwen3.8-flash",
+            "api_key": "sk-qwen", "base_url": "https://ws-0y8jq1w0zd9pd1km.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+            "is_active": True, "is_primary": False, "is_backup": True,
+            "created_at": None, "updated_at": None,
+        }
+        with mock.patch.dict(os.environ, {"MCP_ALLOWED_HOSTS": "meu-financeiro-service,crm_app"}), \
+             mock.patch("meu_agente_cli.db.create_llm_config", return_value=(created_qwen, None)):
+            r_qwen = self.client.post(
+                "/api/llms",
+                json={
+                    "name": "Qwen 3.8-Flash",
+                    "provider": "qwen",
+                    "model": "qwen3.8-flash",
+                    "api_key": "sk-qwen",
+                    "base_url": "https://ws-0y8jq1w0zd9pd1km.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    "is_backup": True,
+                },
+                headers=self.headers,
+            )
+        self.assertEqual(r_qwen.status_code, 200)
+        self.assertTrue(r_qwen.json()["success"])
+
     def test_llm_usage_and_test_endpoint(self):
         fake_summary = {
             "period": "today",
