@@ -4,6 +4,7 @@
    ===================================================================== */
 
 :root {
+  color-scheme: dark;
   --bg-darkest: #050807;
   --bg-dark: #070d0a;
   --bg-panel: #0a130f;
@@ -914,6 +915,60 @@ body {
 .form-group label {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.form-group .terminal-input,
+.search-bar-row .terminal-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-medium);
+  color: var(--text-bright);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 3px;
+  outline: none;
+  width: 100%;
+}
+
+.form-group .terminal-input:focus,
+.search-bar-row .terminal-input:focus {
+  border-color: var(--amber);
+}
+
+.terminal-select,
+.terminal-select-compact {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-medium);
+  color: var(--text-bright);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 3px;
+  outline: none;
+  cursor: pointer;
+  color-scheme: dark;
+  width: 100%;
+}
+
+.terminal-select-compact {
+  padding: 5px 8px;
+  font-size: 11px;
+}
+
+.terminal-select:focus,
+.terminal-select-compact:focus {
+  border-color: var(--amber);
+}
+
+.terminal-select option,
+.terminal-select-compact option,
+select option {
+  background-color: var(--bg-panel);
+  color: var(--text-bright);
+}
+
+input[type="checkbox"] {
+  accent-color: var(--amber);
 }
 
 .terminal-textarea {
