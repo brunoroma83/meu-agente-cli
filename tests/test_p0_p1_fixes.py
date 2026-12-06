@@ -178,7 +178,7 @@ class TestP0StabilityFixes(unittest.TestCase):
         self.assertIn("next_run = %s", executed_params["query"])
         new_next_run = executed_params["params"][2]
         self.assertNotEqual(new_next_run, old_next)
-        self.assertGreater(new_next_run, datetime.now() - timedelta(seconds=5))
+        self.assertGreater(new_next_run, db.now_brt() - timedelta(seconds=5))
 
 
 class TestP1SecurityFixes(unittest.TestCase):
