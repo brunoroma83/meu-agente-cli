@@ -17,7 +17,8 @@ x-common-env: &common-env
   TZ: America/Sao_Paulo
   PYTHONUNBUFFERED: "1"
   # Conexão com o PostgreSQL compartilhado (container 'postgres' na rede 'postgres_network')
-  DB_HOST: ${DB_HOST:-postgres}
+  # Usa CONTAINER_DB_HOST (padrão 'postgres') para não conflitar com DB_HOST=127.0.0.1 no .env do host
+  DB_HOST: ${CONTAINER_DB_HOST:-postgres}
   DB_PORT: ${DB_PORT:-5432}
   DB_NAME: ${DB_NAME:-meu_agente_db}
   DB_USER: ${DB_USER:-postgres}
@@ -50,7 +51,7 @@ services:
     labels:
       - "com.centurylinklabs.watchtower.enable=false"
     environment:
-      PGHOST: ${DB_HOST:-postgres}
+      PGHOST: ${CONTAINER_DB_HOST:-postgres}
       PGPORT: ${DB_PORT:-5432}
       PGUSER: ${DB_USER:-postgres}
       PGPASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD no arquivo .env}
