@@ -3,7 +3,9 @@ import re
 import json
 from meu_agente_cli.db import get_connection
 
-BASE_URL = 'https://www.anvisa.gov.br/sistec/Alerta/RelatorioAlerta.asp?NomeColuna=CO_SEQ_ALERTA&Parametro={}'
+# nova URL base para os alertas de tecnovigilância
+BASE_URL = 'https://consultas.anvisa.gov.br/#/alertas-sanitarios/{}?numeroAlerta={}'
+#BASE_URL = 'https://www.anvisa.gov.br/sistec/Alerta/RelatorioAlerta.asp?NomeColuna=CO_SEQ_ALERTA&Parametro={}'
 
 def sanitizar_nome_arquivo(nome: str) -> str:
     """Remove caracteres inválidos para nomes de arquivos."""
@@ -79,7 +81,7 @@ def buscar_alertas(**kwargs):
                 if texto and len(texto) > 800:
                     texto_exibido += "..."
 
-                alerta_url = BASE_URL.format(numero_alerta)
+                alerta_url = BASE_URL.format(numero_alerta, numero_alerta)
                 
                 mensagem += f"{i+1}. Alerta {numero_alerta}\nURL: {alerta_url}\n{texto_exibido}\n\n"
 
