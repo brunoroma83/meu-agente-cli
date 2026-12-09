@@ -2,18 +2,19 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>BROMA Agent — Terminal</title>
-  <link rel="stylesheet" href="/static/css/terminal.css?v=2.2.1">
+  <link rel="stylesheet" href="/static/css/terminal.css?v=2.3.0">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
 </head>
 <body class="theme-broma-teal">
   <div class="app-layout">
+    <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
     
     <!-- ================================================================= -->
     <!-- SIDEBAR ESQUERDA: NAVEGAÇÃO & GATEWAY STATUS                      -->
     <!-- ================================================================= -->
-    <aside class="sidebar-left">
+    <aside id="sidebar-left" class="sidebar-left">
       <div class="sidebar-brand">
         <div class="brand-title">
           <span class="brand-icon">⚡</span>
@@ -22,9 +23,12 @@
             <span class="brand-sub">AGENT</span>
           </div>
         </div>
-        <button id="btn-toggle-left" class="icon-btn" title="Recolher menu">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
-        </button>
+        <div class="sidebar-brand-actions">
+          <button id="btn-toggle-left" class="icon-btn desktop-only-btn" type="button" title="Recolher menu" aria-label="Recolher menu">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <button id="btn-close-left" class="icon-btn drawer-close-btn" type="button" title="Fechar menu" aria-label="Fechar menu">✕</button>
+        </div>
       </div>
 
       <nav class="nav-menu">
@@ -118,11 +122,17 @@
     <main class="main-terminal">
       <header class="terminal-header">
         <div class="header-breadcrumb">
+          <button id="btn-mobile-menu" class="icon-btn mobile-nav-btn" type="button" title="Abrir menu" aria-label="Abrir menu" aria-controls="sidebar-left" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
           <span class="crumb-title" id="current-view-title">Chat</span>
         </div>
         <div class="header-right">
           <span class="terminal-badge mono" id="header-workspace-badge">/app</span>
-          <button id="btn-clear-terminal" class="terminal-action-btn" title="Limpar conversa (Ctrl+L)">Clear</button>
+          <button id="btn-clear-terminal" class="terminal-action-btn" type="button" title="Limpar conversa (Ctrl+L)">Clear</button>
+          <button id="btn-mobile-panel" class="icon-btn mobile-panel-btn" type="button" title="Modelo e Sessões" aria-label="Abrir modelo e sessões" aria-controls="sidebar-right" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          </button>
         </div>
       </header>
 
@@ -132,6 +142,10 @@
           
           <!-- BANNER PIXEL ART BROMA-AGENT -->
           <div class="broma-banner">
+            <div class="mobile-brand-banner">
+              <span class="brand-icon">⚡</span>
+              <span class="mobile-brand-title">BROMA AGENT</span>
+            </div>
             <pre class="pixel-logo">
 ██████╗ ██████╗  ██████╗ ███╗   ███╗ █████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗
 ██╔══██╗██╔══██╗██╔═══██╗████╗ ████║██╔══██╗     ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
@@ -217,9 +231,9 @@
 
           <div class="terminal-input-row">
             <span class="prompt-symbol">&gt;</span>
-            <textarea id="terminal-input" class="terminal-input" placeholder='Digite sua mensagem... (Shift+Enter para quebra de linha)' rows="1" autocomplete="off" autofocus></textarea>
+            <textarea id="terminal-input" class="terminal-input" placeholder='Digite sua mensagem... (Shift+Enter para quebra de linha)' rows="1" autocomplete="off"></textarea>
             <span class="blinking-cursor">_</span>
-            <button id="btn-submit-prompt" class="btn-send-terminal">SEND ↵</button>
+            <button id="btn-submit-prompt" class="btn-send-terminal" type="button">SEND ↵</button>
           </div>
         </div>
       </section>
@@ -321,24 +335,26 @@
           </div>
 
           <div class="terminal-card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+            <div class="card-header-row">
               <h3 style="margin: 0;">Servidores MCP Configurados</h3>
               <button id="btn-refresh-mcp" class="terminal-btn-small" type="button">Atualizar 🔄</button>
             </div>
-            <table class="terminal-table" id="table-mcp">
-              <thead>
-                <tr>
-                  <th>Nome</th>
-                  <th>URL</th>
-                  <th>Transporte</th>
-                  <th>Status</th>
-                  <th>Ações</th>
-                </tr>
-              </thead>
-              <tbody id="tbody-mcp">
-                <tr><td colspan="5" class="text-center">Carregando servidores...</td></tr>
-              </tbody>
-            </table>
+            <div class="table-responsive">
+              <table class="terminal-table" id="table-mcp">
+                <thead>
+                  <tr>
+                    <th>Nome</th>
+                    <th>URL</th>
+                    <th>Transporte</th>
+                    <th>Status</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-mcp">
+                  <tr><td colspan="5" class="text-center">Carregando servidores...</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -353,7 +369,7 @@
 
           <!-- CADASTRO / EDIÇÃO DE LLM -->
           <div class="terminal-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <div class="card-header-row">
               <h3 id="llm-form-title" style="margin:0;">Adicionar Novo LLM</h3>
               <button type="button" id="btn-llm-cancel-edit" class="terminal-btn-ghost" style="display:none;">Cancelar Edição ✖</button>
             </div>
@@ -412,7 +428,7 @@
 
           <!-- LISTA DE LLMs CONFIGURADOS -->
           <div class="terminal-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div class="card-header-row">
               <h3 style="margin:0;">LLMs Configurados no Sistema</h3>
               <button id="btn-refresh-llms" class="terminal-btn-small" type="button">Atualizar 🔄</button>
             </div>
@@ -559,25 +575,27 @@
 
           <div class="terminal-card">
             <h3>Agendamentos Ativos</h3>
-            <table class="terminal-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Nome</th>
-                  <th>Cron</th>
-                  <th>Próxima Execução</th>
-                  <th>Última Execução</th>
-                  <th>Instrução</th>
-                  <th>Ações</th>
-                </tr>
-              </thead>
-              <tbody id="tbody-cron">
-                <tr><td colspan="7" class="text-center">Carregando cron jobs...</td></tr>
-              </tbody>
-            </table>
+            <div class="table-responsive">
+              <table class="terminal-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Nome</th>
+                    <th>Cron</th>
+                    <th>Próxima Execução</th>
+                    <th>Última Execução</th>
+                    <th>Instrução</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-cron">
+                  <tr><td colspan="7" class="text-center">Carregando cron jobs...</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
           <div class="terminal-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div class="card-header-row">
               <h3 style="margin:0;">Histórico de Execuções (cron_job_logs)</h3>
               <button id="btn-refresh-cron-logs" class="terminal-btn-small" type="button">Atualizar Logs 🔄</button>
             </div>
@@ -671,7 +689,7 @@
             <p>Resumo de provedor LLM, failover automático, segurança e limites ativos (sem expor segredos).</p>
           </div>
           <div class="terminal-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div class="card-header-row">
               <h3 style="margin:0;">Parâmetros Ativos</h3>
               <button id="btn-refresh-config" class="terminal-btn-small" type="button">Atualizar 🔄</button>
             </div>
@@ -713,7 +731,11 @@ Console CLI &amp; Telegram:
     <!-- ================================================================= -->
     <!-- SIDEBAR DIREITA: MODELO & SESSÕES                                 -->
     <!-- ================================================================= -->
-    <aside class="sidebar-right">
+    <aside id="sidebar-right" class="sidebar-right">
+      <div class="sidebar-right-mobile-header">
+        <span class="section-title">MODELO &amp; SESSÕES</span>
+        <button id="btn-close-right" class="icon-btn drawer-close-btn" type="button" title="Fechar painel" aria-label="Fechar painel">✕</button>
+      </div>
       <div class="model-section">
         <div class="section-header-row">
           <span class="section-title">MODEL</span>
@@ -778,6 +800,6 @@ Console CLI &amp; Telegram:
     </div>
   </div>
 
-  <script src="/static/js/terminal.js?v=2.2.0"></script>
+  <script src="/static/js/terminal.js?v=2.3.0"></script>
 </body>
 </html>

@@ -30,6 +30,42 @@ class TestBromaWebServer(unittest.TestCase):
         self.assertIn("pixel-logo", res.text)
         self.assertIn("auth-modal", res.text)
 
+    def test_mobile_responsive_markup_and_css(self):
+        """Garante que o template e o CSS incluem controles e media queries de responsividade mobile."""
+        html_res = self.client.get("/")
+        self.assertEqual(html_res.status_code, 200)
+        html = html_res.text
+        for token in (
+            "viewport-fit=cover",
+            'id="drawer-backdrop"',
+            'id="btn-mobile-menu"',
+            'id="btn-mobile-panel"',
+            'id="btn-close-left"',
+            'id="btn-close-right"',
+            'class="mobile-brand-banner"',
+        ):
+            self.assertIn(token, html)
+
+        # Todas as tabelas .terminal-table devem estar dentro de .table-responsive
+        table_count = html.count('class="terminal-table"')
+        responsive_wrapper_count = html.count('class="table-responsive"')
+        self.assertGreaterEqual(table_count, 5)
+        self.assertGreaterEqual(responsive_wrapper_count, table_count)
+
+        css_res = self.client.get("/static/css/terminal.css")
+        self.assertEqual(css_res.status_code, 200)
+        css = css_res.text
+        for rule in (
+            "100dvh",
+            "@media (max-width: 1024px)",
+            "@media (max-width: 768px)",
+            "@media (max-width: 480px)",
+            ".drawer-open",
+            "safe-area-inset-bottom",
+            "font-size: 16px",
+        ):
+            self.assertIn(rule, css)
+
     def test_api_requires_authentication(self):
         """Garante que endpoints /api/* rejeitam acesso não autenticado com 401."""
         res = self.client.get("/api/status")

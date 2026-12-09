@@ -19,12 +19,14 @@ const state = {
 
 document.addEventListener('DOMContentLoaded', async () => {
   initNavigation();
+  initResponsiveDrawers();
   initTerminalInput();
   initActionButtons();
   initAuthControls();
   const isAuthed = await checkAuthAndBootstrap();
   if (isAuthed) {
     loadInitialData();
+    focusChatInputIfDesktop();
   }
 });
 
@@ -119,6 +121,96 @@ function initAuthControls() {
 }
 
 // =====================================================================
+// DRAWERS RESPONSIVOS (MOBILE & TABLET)
+// =====================================================================
+
+function isCompactViewport() {
+  return window.innerWidth <= 768 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+}
+
+function focusChatInputIfDesktop() {
+  if (isCompactViewport()) return;
+  setTimeout(() => {
+    const input = document.getElementById('terminal-input');
+    if (input) input.focus();
+  }, 50);
+}
+
+function closeDrawers() {
+  const left = document.getElementById('sidebar-left') || document.querySelector('.sidebar-left');
+  const right = document.getElementById('sidebar-right') || document.querySelector('.sidebar-right');
+  const backdrop = document.getElementById('drawer-backdrop');
+  const btnMenu = document.getElementById('btn-mobile-menu');
+  const btnPanel = document.getElementById('btn-mobile-panel');
+
+  if (left) left.classList.remove('drawer-open');
+  if (right) right.classList.remove('drawer-open');
+  if (backdrop) {
+    backdrop.classList.remove('visible');
+    backdrop.setAttribute('aria-hidden', 'true');
+  }
+  if (btnMenu) btnMenu.setAttribute('aria-expanded', 'false');
+  if (btnPanel) btnPanel.setAttribute('aria-expanded', 'false');
+}
+
+function openDrawer(side) {
+  if (side === 'left' && window.innerWidth > 768) return;
+  if (side === 'right' && window.innerWidth > 1024) return;
+
+  const left = document.getElementById('sidebar-left') || document.querySelector('.sidebar-left');
+  const right = document.getElementById('sidebar-right') || document.querySelector('.sidebar-right');
+  const backdrop = document.getElementById('drawer-backdrop');
+  const btnMenu = document.getElementById('btn-mobile-menu');
+  const btnPanel = document.getElementById('btn-mobile-panel');
+
+  const target = side === 'left' ? left : right;
+  const alreadyOpen = target && target.classList.contains('drawer-open');
+
+  closeDrawers();
+  if (alreadyOpen || !target) return;
+
+  target.classList.add('drawer-open');
+  if (backdrop) {
+    backdrop.classList.add('visible');
+    backdrop.setAttribute('aria-hidden', 'false');
+  }
+  if (side === 'left' && btnMenu) btnMenu.setAttribute('aria-expanded', 'true');
+  if (side === 'right' && btnPanel) btnPanel.setAttribute('aria-expanded', 'true');
+}
+
+function initResponsiveDrawers() {
+  const btnMenu = document.getElementById('btn-mobile-menu');
+  const btnPanel = document.getElementById('btn-mobile-panel');
+  const btnCloseLeft = document.getElementById('btn-close-left');
+  const btnCloseRight = document.getElementById('btn-close-right');
+  const backdrop = document.getElementById('drawer-backdrop');
+
+  if (btnMenu) btnMenu.addEventListener('click', () => openDrawer('left'));
+  if (btnPanel) btnPanel.addEventListener('click', () => openDrawer('right'));
+  if (btnCloseLeft) btnCloseLeft.addEventListener('click', closeDrawers);
+  if (btnCloseRight) btnCloseRight.addEventListener('click', closeDrawers);
+  if (backdrop) backdrop.addEventListener('click', closeDrawers);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeDrawers();
+    }
+  });
+
+  if (window.matchMedia) {
+    const desktopMq = window.matchMedia('(min-width: 1025px)');
+    const onViewportChange = (e) => {
+      if (e.matches) closeDrawers();
+    };
+    if (desktopMq.addEventListener) {
+      desktopMq.addEventListener('change', onViewportChange);
+    } else if (desktopMq.addListener) {
+      desktopMq.addListener(onViewportChange);
+    }
+  }
+}
+
+// =====================================================================
 // NAVEGAÇÃO DE VIEWS (SIDEBAR ESQUERDA)
 // =====================================================================
 
@@ -142,6 +234,7 @@ function initNavigation() {
 
 function switchView(viewName) {
   state.activeView = viewName;
+  closeDrawers();
 
   // Atualiza botões da navegação
   document.querySelectorAll('.nav-item').forEach(btn => {
@@ -207,10 +300,7 @@ function switchView(viewName) {
     }
   }
   if (viewName === 'chat') {
-    setTimeout(() => {
-      const input = document.getElementById('terminal-input');
-      if (input) input.focus();
-    }, 50);
+    focusChatInputIfDesktop();
   }
 }
 
@@ -518,6 +608,7 @@ function initActionButtons() {
     btnNewChat.addEventListener('click', () => {
       clearTerminalScreen();
       switchView('chat');
+      closeDrawers();
     });
   }
 
@@ -708,7 +799,10 @@ async function loadSessions() {
             <span>${s.message_count} msgs</span>
           </div>
         `;
-        item.addEventListener('click', () => switchView('chat'));
+        item.addEventListener('click', () => {
+          switchView('chat');
+          closeDrawers();
+        });
         list.appendChild(item);
       });
       const overview = document.getElementById('sessions-overview-box');
